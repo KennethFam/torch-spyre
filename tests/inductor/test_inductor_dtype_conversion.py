@@ -165,6 +165,105 @@ class TestExplicitConversion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
+    # A conversion of a slice whose consumer moves the stick (a slice added to the
+    # transpose of another) needs the input restickified before the cast, as the
+    # cast's own output cannot be (#6239). The sums are of fp16 inputs in fp32, so
+    # the tolerance is far tighter than the 0.1 default: a wrong element is off by
+    # a whole input value, not by rounding.
+    _SLICED_RESTICK_TOL = dict(atol=1e-2, rtol=1e-2)
+
+    def _sliced_restickify_case(self, tag, row, col, dtype=torch.float16):
+        """``a[row:row+64, col:col+64].float() + b[...].float().t()`` on [128, 128]."""
+        x = cached_randn((128, 128), differentiation=f"sliced_restick_x_{tag}")
+        y = cached_randn((128, 128), differentiation=f"sliced_restick_y_{tag}")
+        x, y = x.to(dtype), y.to(dtype)
+
+        def fn(a, b):
+            return (
+                a[row : row + 64, col : col + 64].to(torch.float32)
+                + b[row : row + 64, col : col + 64].to(torch.float32).t()
+            )
+
+        self.compare_with_cpu(fn, x, y, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_restickify_aligned_col_offset(self):
+        """A slice at a stick-aligned column offset: its num-sticks dim holds the
+        constant 1, which the restickify target must still find."""
+        self._sliced_restickify_case("aligned", 64, 64)
+
+    def test_to_dtype_sliced_read_restickify_mid_stick_offset(self):
+        """Both slices start mid-stick on the columns. Neither has a dense layout
+        the other can pair with, so the conversions read their inputs in a sparse
+        layout."""
+        self._sliced_restickify_case("mid_col", 0, 32)
+
+    def test_to_dtype_sliced_read_restickify_mid_stick_row_offset(self):
+        """Both slices start mid-stick on the rows, so the restickified source is
+        the one with the offset stick."""
+        self._sliced_restickify_case("mid_row", 32, 0)
+
+    def test_to_dtype_sliced_read_restickify_mid_stick_both_offsets(self):
+        """Both offsets mid-stick at once, with a row offset on top."""
+        self._sliced_restickify_case("mid_both", 64, 32)
+
+    def test_to_dtype_sliced_read_restickify_bf16(self):
+        """The same pairing for bf16, which shares fp16's device format
+        (SEN169_FP16), so takes the same restickify sources."""
+        self._sliced_restickify_case("bf16", 0, 32, dtype=torch.bfloat16)
+
+    # A reshape together with a slice (#6239): a slice of a reshaped view, and a
+    # reshape around a single sliced operand, so the consumer is not a multi-arg
+    # pointwise with mixed element arrangements.
+    def _sliced_reshape_inputs(self, tag):
+        x = cached_randn((128, 128), differentiation=f"sliced_reshape_x_{tag}")
+        y = cached_randn((128, 128), differentiation=f"sliced_reshape_y_{tag}")
+        return x, y
+
+    def test_to_dtype_sliced_read_restickify_of_reshaped_view_aligned(self):
+        """A slice of a reshaped view, so the host coordinates carry a reshape and
+        an offset (column 64), added to the transpose of another."""
+        x, y = self._sliced_reshape_inputs("view_aligned")
+
+        def fn(a, b):
+            return (
+                a.view(128, 2, 64)[0:64, 1, :].to(torch.float32)
+                + b.view(128, 2, 64)[0:64, 1, :].to(torch.float32).t()
+            )
+
+        self.compare_with_cpu(fn, x, y, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_restickify_of_reshaped_view_mid_stick(self):
+        """The same with the offset mid-stick (column 32)."""
+        x, y = self._sliced_reshape_inputs("view_mid")
+
+        def fn(a, b):
+            return (
+                a.view(128, 4, 32)[0:32, 1, :].to(torch.float32)
+                + b.view(128, 4, 32)[0:32, 1, :].to(torch.float32).t()
+            )
+
+        self.compare_with_cpu(fn, x, y, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_reshape_then_cast_reduction(self):
+        """A mid-stick slice reshaped, converted, then reduced over the dim the
+        reshape split off."""
+        x, _ = self._sliced_reshape_inputs("reshape_cast")
+
+        def fn(a):
+            return a[0:64, 32:96].reshape(32, 2, 64).to(torch.float32).sum(1)
+
+        self.compare_with_cpu(fn, x, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_cast_then_reshape_reduction(self):
+        """A mid-stick slice converted, reshaped, then reduced over the leading
+        dim the reshape split off."""
+        x, _ = self._sliced_reshape_inputs("cast_reshape")
+
+        def fn(a):
+            return a[0:64, 32:96].to(torch.float32).reshape(32, 2, 64).sum(0)
+
+        self.compare_with_cpu(fn, x, run_eager=False, **self._SLICED_RESTICK_TOL)
+
     def test_to_dtype_expanded_view_fp16_to_fp32(self):
         """fp16->fp32 on an expand()ed zero-stride tensor."""
         x = cached_randn((1, 64), differentiation="ncex03_expand")
@@ -557,7 +656,6 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, y, run_eager=False)
 
-    @_rejected("mixed element arrangements", "#2252")
     def test_stack_fp16_fp32_implicit_promotion(self):
         """stack([fp16, fp32]) implicit promotion."""
         x = cached_randn((4, 64), differentiation="tp04_fp16")
@@ -568,7 +666,6 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, y, run_eager=False)
 
-    @_rejected("mixed element arrangements", "#2252")
     def test_cat_fp16_fp32_implicit_promotion(self):
         """cat([fp16, fp32]) implicit promotion."""
         x = cached_randn((4, 64), differentiation="spe06_fp16")
@@ -622,6 +719,125 @@ class TestImplicitPromotion(unittest.TestCase):
             return torch.sum(t, dtype=torch.float32)
 
         self.compare_with_cpu(fn, x, run_eager=False)
+
+    # bool and integer inputs sum in fp32 (_lower_sum_impl), so dtype=float32 skips the
+    # cast back. Aligned shapes and sums far below 2**24, so the result is an exact
+    # count: compare with no tolerance. (Unaligned bools are in test_inductor_ops.py.)
+    def test_sum_bool_with_dtype_fp32(self):
+        """torch.sum(bool, dtype=fp32) — exact count."""
+        x = (
+            utils_inductor.cached_randint(
+                (67, 256), differentiation="spe05_bool", high=2, dtype=torch.int32
+            )
+            > 0
+        )
+
+        def fn(t):
+            return torch.sum(t, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    def test_sum_bool_dim_with_dtype_fp32(self):
+        """torch.sum(bool, dim=1, dtype=fp32) — exact per-row count."""
+        x = (
+            utils_inductor.cached_randint(
+                (67, 256), differentiation="spe05_bool_dim", high=2, dtype=torch.int32
+            )
+            > 0
+        )
+
+        def fn(t):
+            return torch.sum(t, dim=1, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    def test_sum_int32_with_dtype_fp32(self):
+        """torch.sum(int32, dtype=fp32) — exact below 2**24."""
+        x = utils_inductor.cached_randint(
+            (67, 256), differentiation="spe05_i32", dtype=torch.int32
+        )
+
+        def fn(t):
+            return torch.sum(t, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    def test_sum_int64_with_dtype_fp32(self):
+        """torch.sum(int64, dtype=fp32) — exact below 2**24."""
+        x = utils_inductor.cached_randint(
+            (67, 256), differentiation="spe05_i64", dtype=torch.int64
+        )
+
+        def fn(t):
+            return torch.sum(t, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    # TODO(#6683): becomes a positive test when integer sums are exact above 2**24.
+    # Integer sums accumulate in fp32 (_lower_sum_impl), so 2**24 + 1 rounds to
+    # 2**24 + 2 (CPU 16777217, device 16777218). 64 elements keep the input
+    # aligned, so the #4014 guard is not involved.
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "int32 sum accumulates in fp32, so a sum above 2**24 that fp32 cannot "
+            "represent is rounded: [2**24, 1, 0...] gives 16777218, not 16777217 "
+            "(#6683)"
+        ),
+    )
+    def test_sum_int32_above_2p24_exact(self):
+        """torch.sum(int32) with a sum above 2**24 must match CPU exactly."""
+        x = torch.zeros(64, dtype=torch.int32)
+        x[0] = 2**24
+        x[1] = 1
+
+        def fn(t):
+            return torch.sum(t)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    # The fp32 -> fp16 cast gives an FP32_TO_DL16 input, so this covers the other
+    # staggered arrangement than the DL16_TO_FP32 bool sums in test_inductor_ops.py.
+    # Integer-valued and below 1024, so the sum is exact.
+    def test_sum_unaligned_fp32_to_fp16_1d(self):
+        """sum of an unaligned fp32 -> fp16 cast, (100,): FP32_TO_DL16."""
+        x = utils_inductor.cached_randint(
+            (100,), differentiation="fp32dl16_1d", low=1, high=5, dtype=torch.float32
+        )
+
+        def fn(t):
+            return torch.sum(t.to(torch.float16))
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    # (4, 100) has two reduction variables, one of them along the stick.
+    def test_sum_unaligned_fp32_to_fp16_2d(self):
+        """sum of an unaligned fp32 -> fp16 cast, (4, 100): two reduction vars."""
+        x = utils_inductor.cached_randint(
+            (4, 100), differentiation="fp32dl16_2d", low=1, high=5, dtype=torch.float32
+        )
+
+        def fn(t):
+            return torch.sum(t.to(torch.float16))
+
+        self.compare_with_cpu(fn, x, run_eager=False)
+
+    def test_sum_unaligned_fp32_to_fp16_tail_run_sizes(self):
+        """sum of fp32 -> fp16 casts with tail-run sizes (60, 63, 68): FP32_TO_DL16."""
+        for n in (60, 63, 68):
+            x = utils_inductor.cached_randint(
+                (n,),
+                differentiation=f"fp32dl16_1d_{n}",
+                low=1,
+                high=5,
+                dtype=torch.float32,
+            )
+
+            def fn(t):
+                return torch.sum(t.to(torch.float16))
+
+            self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
 
     def test_sum_bf16_dtype_fp32(self):
         """torch.sum(bf16, dtype=fp32) — same issue as fp16 variant."""

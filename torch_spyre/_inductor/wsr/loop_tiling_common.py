@@ -39,6 +39,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -47,11 +48,12 @@ from torch.utils._ordered_set import OrderedSet
 from ..errors import Unsupported
 from ..logging_utils import get_logger
 from ..loop_facts import counted_loop_path, enclosing_loops, is_looped
+from ..loop_node import OpsView
 from ..propagate_hints import DimHint
 from ..pass_utils import (
     op_out_coords,
     host_coordinates,
-    indirect_sizes_from_op,
+    indirect_info_from_op,
     invalidate_op_read_writes,
     iteration_space_from_op,
     loop_var_ranges_from_dim_hints,
@@ -236,7 +238,7 @@ def _stick_host_dim(op: ComputedBuffer, device_layout) -> int | None:
         if not writes:
             return None
         out_dep = next(iter(writes))
-        ind_sizes = indirect_sizes_from_op(op)
+        ind_sizes = indirect_info_from_op(op).layout_side.sizes
         dcoords = try_device_coordinates(device_layout, out_dep, ind_sizes)
         if not dcoords:  # None (unrepresentable stick) or empty → no identity
             return None
@@ -282,7 +284,7 @@ def _non_stick_host_dims(op: ComputedBuffer, device_layout) -> dict[int, int]:
             isinstance(out_dep, MemoryDep) and isinstance(host_layout, FixedLayout)
         ):
             return {}
-        ind_sizes = indirect_sizes_from_op(op)
+        ind_sizes = indirect_info_from_op(op).layout_side.sizes
         dcoords = try_device_coordinates(device_layout, out_dep, ind_sizes)
         if not dcoords:
             return {}
@@ -620,7 +622,7 @@ def _capture_logical_iteration_symbols(
     """
 
     data = op.data
-    if not isinstance(data, (Pointwise, Reduction)):
+    if not isinstance(data, (Pointwise, Scan, Reduction)):
         raise Unsupported(
             f"coarse_tile: cannot capture iteration symbols for "
             f"{op.get_name()!r} with data type {type(data).__name__}"
@@ -771,7 +773,7 @@ def _divide_ranges(
     and strides, preserving the within-stick dimension from the original layout.
     """
     data = op.data
-    if not isinstance(data, (Pointwise, Reduction)):
+    if not isinstance(data, (Pointwise, Scan, Reduction)):
         return _DivideRangesResult(None, None)
 
     # Keep this a true no-op when this level does not tile an output dim.
@@ -1687,7 +1689,7 @@ def _should_patch_retiled_load_indexes(
     """Return True when op is an exact-loop consumer of a retiled buffer."""
     if not isinstance(op, ComputedBuffer):
         return False
-    if not isinstance(op.data, (Pointwise, Reduction)):
+    if not isinstance(op.data, (Pointwise, Scan, Reduction)):
         return False
     if counted_loop_path(op, include_extern=True) != group_id:
         return False
@@ -1713,7 +1715,7 @@ def _patch_retiled_load_indexes(
     group_id: tuple[int, ...],
     group_ops: list[Operation],
     retiled_infos: dict[str, _RetiledBufferInfo],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> None:
     """Rewrite stale load indexes for consumers of buffers retiled by coarse tiling."""
     infos_by_name = {

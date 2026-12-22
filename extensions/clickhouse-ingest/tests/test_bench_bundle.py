@@ -185,6 +185,18 @@ def ingest(path, trust="", dry_run=False, **over):
         return bundle._ingest(root, args)
 
 
+@pytest.mark.parametrize("tier", offline.BENCHMARK_TEST_TYPES)
+def test_a_bench_bundle_seals_at_every_benchmark_tier(tmp_path, tier):
+    """Its own two tiers included: spyre-bench's timing and score legs are what `bench` is for, so
+    refusing to seal them was the last thing stopping a leg from labelling its upload honestly."""
+    out = seal(
+        tmp_path, run_dir(tmp_path, result()), f"{tier}.tgz", "--trigger-type", tier
+    )
+    with offline.opened(out) as root:
+        meta = offline.check(root)
+    assert (meta["kind"], meta["test_type"]) == ("bench", tier)
+
+
 def test_sealing_drops_the_engines_trust_claim_and_keys_the_run_by_the_engine_run(
     tmp_path, capsys
 ):
@@ -280,6 +292,26 @@ def test_ingest_writes_every_table_derives_trust_and_is_idempotent(tmp_path, db)
     )
     assert ingest(again)["status"] == "duplicate"
     assert db.rows("SELECT count() FROM benchmark_runs") == [(6,)]
+
+
+def test_a_measuring_svt_leg_is_performance_at_its_own_tier(tmp_path, db):
+    """torch-spyre#7437: an SVT suite that measures keeps test_type 'svt' on a performance
+    verdict, and v_benchmark_results_enriched reports its rows under that tier -- so a reader
+    can tell SVT performance from a vLLM perf run instead of seeing one perf class."""
+    out = seal(
+        tmp_path, run_dir(tmp_path, result()), "svt.tgz", "--trigger-type", "svt"
+    )
+    assert ingest(out)["status"] == "ingested"
+    assert db.rows("SELECT result_kind, test_type FROM artifact_results") == [
+        ("performance", "svt")
+    ]
+    assert db.rows("SELECT DISTINCT test_type FROM v_benchmark_results_enriched") == [
+        ("svt",)
+    ]
+    # The perf class is untouched: nothing of this run is recorded at the perf tier.
+    assert db.rows("SELECT count() FROM artifact_results WHERE test_type = 'perf'") == [
+        (0,)
+    ]
 
 
 def test_a_repeat_with_other_content_is_refused_and_new_repeats_are_added(tmp_path, db):

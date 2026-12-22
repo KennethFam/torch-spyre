@@ -299,6 +299,7 @@ from torch._inductor.ir import Pointwise  # noqa: E402
 from torch_spyre._inductor import config, passes  # noqa: E402
 from torch_spyre._inductor.scratchpad import coarse_tiling  # noqa: E402
 from torch_spyre._inductor.wsr import loop_tiling_lowering as slt  # noqa: E402
+from torch_spyre._inductor.loop_node import flat_view, top_level  # noqa: E402
 
 from test_span_overflow_gate import (  # noqa: E402
     CASES,
@@ -353,7 +354,7 @@ def _recording(run):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         seen.extend(
             _Looped(op)
-            for op in graph.operations
+            for op in flat_view(graph.operations)
             if loop_member_view(op) is not None
             and hasattr(op, "data")
             and op.loop_member.loop_group_id[0] >= group_idx_offset
@@ -364,9 +365,13 @@ def _recording(run):
         return run(), seen
 
 
-def _compile_case(case):
+def _compile_case(case, *, in_solve=True):
+    """Compile ``case`` with the lowering watched. ``in_solve=False`` keeps every
+    group with the pass, so each op takes the planner's tiling."""
     fn, args, limit = case_inputs(case)
-    compiled, looped = _recording(lambda: compile_span_overflow(fn, args, limit))
+    compiled, looped = _recording(
+        lambda: compile_span_overflow(fn, args, limit, in_solve=in_solve)
+    )
     return compiled, looped, fn, args
 
 
@@ -426,7 +431,10 @@ def test_every_looped_op_lists_the_loop_variable_and_some_access_carries_it(case
     ],
 )
 def test_the_step_in_the_index_is_the_tile_advance(case, read_step, write_step):
-    _, looped, _, _ = _compile_case(case)
+    """The steps are those of the planner's tiling (the stick dim of each 2-D
+    case), so every group stays with the pass. The solve may tile these cases on
+    M instead."""
+    _, looped, _, _ = _compile_case(case, in_solve=False)
     reads = [i for op in looped for i in op.reads.values()]
     writes = [i for op in looped for i in op.writes.values()]
     assert any(regex.search(rf"\b{read_step}\*u\d+\b", i) for i in reads), reads
@@ -451,8 +459,9 @@ def test_a_permuted_buffer_tiled_eight_ways_uses_its_own_stride(dim, step):
 def test_a_k_tiled_matmul_carries_the_loop_in_the_index():
     """Both reads advance along the REDUCTION dim (the K tile), by the coefficient
     times the tile extent; the combine and the scratch partial do not advance, so
-    there is no write term."""
-    compiled, looped, _, _ = _compile_case("matmul_k_tiled")
+    there is no write term. The solve would tile this matmul on M, so the group
+    stays with the pass, which tiles K."""
+    compiled, looped, _, _ = _compile_case("matmul_k_tiled", in_solve=False)
     assert compiled.groups == [(1, ["Reduction"], [8])]
     assert looped and all(len(op.loop_vars) == 1 for op in looped), looped
     reads = {n: i for op in looped for n, i in op.reads.items() if n.startswith("arg")}
@@ -475,11 +484,11 @@ def test_the_memoized_read_writes_see_the_term():
     memoized: dict[str, str] = {}
 
     def fill_the_memo_then_tile(graph, groups, group_idx_offset=0):
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if loop_member_view(op) is not None and hasattr(op, "data"):
                 op_read_writes(op)
         result = original(graph, groups, group_idx_offset)
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if loop_member_view(op) is not None and hasattr(op, "data"):
                 reads_writes = op_read_writes(op)
                 memoized[op.get_operation_name()] = " ".join(
@@ -504,7 +513,7 @@ def test_a_for_each_tile_loop_and_a_span_overflow_group_have_distinct_variables(
 
     def spy(graph, groups, group_idx_offset=0):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             info = loop_member_view(op)
             if info is None:
                 continue
@@ -561,7 +570,7 @@ def _nodes_of(operations):
             yield from _nodes_of(op.body)
 
 
-def _compile_seeing_nodes(fn, args, limit):
+def _compile_seeing_nodes(fn, args, limit, *, in_solve=True):
     """Compile, and return ``(compiled, nodes, violations)`` as the pass loop leaves
     the operations just before the scheduler: every ``LoopNode`` (nested ones
     included) with the names of its leaf ops, and what the loop checker finds."""
@@ -579,13 +588,13 @@ def _compile_seeing_nodes(fn, args, limit):
                 node.trip_count,
                 [o.get_operation_name() for o in all_ops(node.body)],
             )
-            for node in _nodes_of(graph.operations)
+            for node in _nodes_of(top_level(graph.operations))
         ]
-        seen["violations"] = find_violations(list(graph.operations))
+        seen["violations"] = find_violations(list(top_level(graph.operations)))
         return original(graph)
 
     with mock.patch.object(passes, "_hand_off_loop_nodes", spy):
-        compiled = compile_span_overflow(fn, args, limit)
+        compiled = compile_span_overflow(fn, args, limit, in_solve=in_solve)
     return compiled, seen["nodes"], seen["violations"]
 
 
@@ -608,7 +617,7 @@ def test_a_span_overflow_group_is_one_loop_node(case):
     assert _relative_error(compiled.outputs, fn(*[a.float() for a in args])) < 2e-2
 
 
-def _compile_seeing_carries(fn, args, limit):
+def _compile_seeing_carries(fn, args, limit, *, in_solve=True):
     """Compile, and return ``(compiled, [(node name, [(storage, update, storage is a
     carry storage to the allocator, storage op has the record, update has it)])])``
     as the pass loop leaves the nodes just before the scheduler."""
@@ -635,18 +644,19 @@ def _compile_seeing_carries(fn, args, limit):
                     for r in node.carries
                 ],
             )
-            for node in _nodes_of(graph.operations)
+            for node in _nodes_of(top_level(graph.operations))
         ]
         return original(graph)
 
     with mock.patch.object(passes, "_hand_off_loop_nodes", spy):
-        compiled = compile_span_overflow(fn, args, limit)
+        compiled = compile_span_overflow(fn, args, limit, in_solve=in_solve)
     return compiled, seen["carries"]
 
 
 def test_a_k_tiled_matmul_is_a_node_with_its_accumulator_declared_as_a_carry():
     fn, args, limit = case_inputs("matmul_k_tiled")
-    compiled, carries = _compile_seeing_carries(fn, args, limit)
+    # The solve would tile this matmul on M, with no accumulator.
+    compiled, carries = _compile_seeing_carries(fn, args, limit, in_solve=False)
     assert len(carries) == 1, carries
     _, records = carries[0]
     assert len(records) == 1, records
@@ -687,16 +697,20 @@ def test_a_reduction_over_a_tiled_dim_declares_its_accumulator(fn, name):
 )
 def test_declaring_the_carry_does_not_change_the_kernel(case, fn, shapes):
     """The record is for what plans after the lowering; at these sizes the allocator
-    makes the same choices with and without it, so the generated kernel is the same."""
+    makes the same choices with and without it, so the generated kernel is the same.
+    Every group stays with the pass, which tiles K. With an output tiling, which the
+    solve may pick, there is no carry, and the two kernels would be the same
+    whatever the record did."""
     limit = CASES["matmul_k_tiled"][2] if case == "k_tiled_matmul" else 2 * 1024 * 1024
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
     # One CP-SAT worker: a parallel search can return a different one of several
     # equally good plans (another core division, another LX offset) on two compiles
     # of the same graph, and this compares the whole generated text.
     with config.patch({"num_cpus": 1}):
-        with_record = compile_span_overflow(fn, args, limit)
+        with_record = compile_span_overflow(fn, args, limit, in_solve=False)
         with mock.patch.object(slt, "_apply_carries", lambda edits: None):
-            without = compile_span_overflow(fn, args, limit)
+            without = compile_span_overflow(fn, args, limit, in_solve=False)
+    assert any("_combine_" in name for name in with_record.added), with_record.added
     assert _normalised(with_record.code) == _normalised(without.code)
 
 
@@ -718,14 +732,17 @@ def test_a_for_each_tile_node_and_a_span_overflow_node_in_one_graph():
 
 def test_a_k_tiled_group_and_a_copy_out_group_become_two_nodes():
     """Two groups in one graph, each its own node with its own loop variable; only
-    the K-tiled one declares a carry."""
+    the K-tiled one declares a carry. Both groups stay with the pass: the solve
+    would tile the matmul on M."""
 
     def fn(a, b, c, d):
         return a @ b, c + d
 
     shapes = [(2048, 2048), (2048, 256), (2048, 512), (2048, 512)]
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    compiled, nodes, violations = _compile_seeing_nodes(fn, args, 1024 * 1024)
+    compiled, nodes, violations = _compile_seeing_nodes(
+        fn, args, 1024 * 1024, in_solve=False
+    )
     assert compiled.groups == [(1, ["Reduction"], [8]), (1, ["Pointwise"], [2])]
     assert len(nodes) == 2, nodes
     assert sorted(n[2] for n in nodes) == [2, 8], nodes

@@ -168,12 +168,14 @@ class TestSdpaScalarHyperparameters:
         """
         Causal SDPA: ``masked_fill`` with a negative **Python float** ``-1.0e4`` (in-range for FP16).
         """
-        strict_xfail(
-            request,
-            torch._inductor.exc.InductorError,
-            "insert_restickify_padding asserts len(syms) == 1 for the transpose "
-            "fused into the matmul (#4671)",
-        )
+        if execution_mode == "compiled":
+            strict_xfail(
+                request,
+                torch._inductor.exc.InductorError,
+                "the host kernel for the causal mask fails in Inductor's C++ "
+                "codegen: where() gets a float32 mask (_get_mask_cast "
+                "asserts) (#7187)",
+            )
         b, h, s, d = (
             self._MASK_SMALL["b"],
             self._MASK_SMALL["h"],
@@ -205,18 +207,10 @@ class TestSdpaScalarHyperparameters:
             run_eager=(execution_mode == "eager"),
         )
 
-    def test_sdpa_masked_fill_zero_dim_tensor_scalar_fp16(
-        self, request, execution_mode
-    ):
+    def test_sdpa_masked_fill_zero_dim_tensor_scalar_fp16(self, execution_mode):
         """
         Causal mask with fill = **0-D tensor** ``torch.tensor(-1.0e4, dtype=float16)`` (tensor “scalar”).
         """
-        strict_xfail(
-            request,
-            torch._inductor.exc.InductorError,
-            "insert_restickify_padding asserts len(syms) == 1 for the transpose "
-            "fused into the matmul (#4671)",
-        )
         b, h, s, d = (
             self._MASK_SMALL["b"],
             self._MASK_SMALL["h"],
@@ -417,16 +411,8 @@ class TestSdpaScalarHyperparameters:
         )
 
     @pytest.mark.parametrize("dtype", [torch.float16, torch.float32], ids=str)
-    def test_sdpa_causal_triu_mask_neg_inf(self, request, execution_mode, dtype):
+    def test_sdpa_causal_triu_mask_neg_inf(self, execution_mode, dtype):
         """SDPA: causal mask via ``triu`` + ``masked_fill(..., -inf)``."""
-        if dtype == torch.float32:
-            # fp32 scores need the host-bool mask cast to fp32, which yields a
-            # staggered EA that is refused as mixed EA, pending #5495.
-            strict_xfail(
-                request,
-                (torch._inductor.exc.InductorError, NotImplementedError),
-                "fp32 masked_fill mask refused as mixed EA, pending #5495",
-            )
 
         def causal_attention(q, k, v):
             d_k = q.size(-1)

@@ -133,10 +133,6 @@ SCALE_MIN = 1.1920928955078125e-07
 # XFAIL definitions: (reason, raises) with the exact exception each tracked issue raises.
 # Every compile failure surfaces from torch.compile as torch._inductor.exc.InductorError
 # (the inner AssertionError / KeyError / RuntimeError / Unsupported is wrapped by it).
-_LAYER_NORM_IN_LOOP = (
-    "F.layer_norm in for_each_tile body: Incompatible ElementArrangement in multi-arg op, op: while_loop, #6612",
-    InductorError,
-)
 _ROW_AXIS_RESHAPE = (
     "view changing the tile row axis: AssertionError affine stride is not divisible by the loop step, #6613",
     InductorError,
@@ -149,34 +145,15 @@ _FP8_INDUCTOR_BUF = (
     "FP8 linear in for_each_tile: KeyError No FX node for while_loop_body_graph_0_0_buf9 in split_multi_ops, #6698",
     InductorError,
 )
-_INDEX_COPY_IN_LOOP = (
-    "index_copy_ in for_each_tile: Unsupported indirect symbol tmp0 not found in indirect_sizes, #6483 / #6412",
-    InductorError,
-)
-_KV_CACHE_WRITE_FAIL = (
-    "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but writes the wrong slot row on Spyre (output mismatches CPU), #6412",
-    AssertionError,
-)
-_KV_CACHE_WRITE_DROPPED = (
-    "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but drops the write on Spyre: the slot keeps the old cache value, so attention reads stale K/V (output mismatches CPU), #6412",
-    AssertionError,
-)
-_VISION_MASK_FAIL = (
-    "AssertionError in _consume_tile_dim_markers: multiple newly-inlined MemoryDep reads, #6479",
-    InductorError,
-)
 _VISION_POOL_PROJ_FAIL = (
     "reshape(9, -1, C).sum(0) in for_each_tile: AssertionError Unsupported coordinate expression 64*c2/9 (non-unit fraction in views.py Term.from_coordinate), #1353",
     InductorError,
 )
+# The encoder's constant_pad_nd inside the for_each_tile body reads at a tile offset
+# its layout cannot serve, so it is refused before batchmatmul is reached (#6556).
 _SIGLIP_ENCODER_REJECT = (
     "#6556",
-    r"batchmatmul: cannot restickify any input layout",
-)
-# The fp32 YOLO conv modules lower to an fp32 batchmatmul, which Spyre rejects (#5779).
-_YOLO_CONV_REJECT = (
-    "#5779",
-    r"batchmatmul on DataFormats\.IEEE_FP32",
+    r"Unexpected stick expression",
 )
 _YOLO_BN_FAIL = (
     "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
@@ -194,9 +171,10 @@ _YOLO_SPPF_FAIL = (
     "RuntimeError Cannot resolve target for 'index_expr' in split_multi_ops, #4502",
     InductorError,
 )
-_YOLO_C3K_FAIL = (
-    "AssertionError assert len(syms) == 1 in _pad_restickify_input for transpose fused into matmul, #4671",
-    InductorError,
+# An identity copy of the declared input sits outside the for_each_tile loop (#7304).
+_YOLO_C3K_REJECT = (
+    "#7304",
+    r"does not support: identity .* outside any for_each_tile loop",
 )
 
 
@@ -1510,7 +1488,6 @@ CASES: tuple[Case, ...] = (
         _make_emb_3table_inputs(30528, 768, tag="bert_emb"),
         op="norm",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
         note="Models: BERT, RoBERTa",
     ),
     Case(
@@ -1578,7 +1555,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="matmul",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "bert_intermediate",
@@ -1611,7 +1587,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="matmul",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "bert_layer_norm",
@@ -1625,7 +1600,6 @@ CASES: tuple[Case, ...] = (
             (1.0 + _w((768,), "b_ln_w", scale=0.1), _w((768,), "b_ln_b", scale=0.1)),
         ),
         op="norm",
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "bert_token_classifier",
@@ -1659,7 +1633,6 @@ CASES: tuple[Case, ...] = (
             ),
         ),
         op="matmul",
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "self_output_linear_residual_layer_norm",
@@ -1679,7 +1652,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="matmul",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
         note="Models: RoBERTa, Granite Embedding",
     ),
     Case(
@@ -1735,7 +1707,6 @@ CASES: tuple[Case, ...] = (
         n_dyn=2,
         # exact: embedding gather copies rows, no arithmetic
         ref_native_dtype=True,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "granite_emb_bert_self_attention_qkv",
@@ -1825,7 +1796,6 @@ CASES: tuple[Case, ...] = (
         chunked_reference=True,
         # exact: KV-cache write copies rows, no arithmetic
         ref_native_dtype=True,
-        xfail_reason=_INDEX_COPY_IN_LOOP,
         note="Models: Mistral, Ministral",
     ),
     Case(
@@ -1909,7 +1879,6 @@ CASES: tuple[Case, ...] = (
         lambda r: ((_segments(r),), ()),
         op="pointwise",
         chunked_reference=True,
-        xfail_reason=_VISION_MASK_FAIL,
     ),
     Case(
         "mistral_vision_block",
@@ -1923,7 +1892,6 @@ CASES: tuple[Case, ...] = (
         n_dyn=4,
         out_dim=1,
         chunked_reference=True,
-        xfail_reason=_VISION_MASK_FAIL,
     ),
     Case(
         "ministral_qkv_split",
@@ -1983,7 +1951,6 @@ CASES: tuple[Case, ...] = (
         n_dyn=3,
         n_carry=2,
         chunked_reference=True,
-        xfail_reason=_INDEX_COPY_IN_LOOP,
         note="Models: Granite 4.1, Granite 4.2, Granite 3.3 FP8",
     ),
     Case(
@@ -2038,7 +2005,6 @@ CASES: tuple[Case, ...] = (
         _make_gemma4_attn_inputs,
         op="attention",
         n_dyn=6,
-        xfail_reason=_KV_CACHE_WRITE_FAIL,
     ),
     Case(
         "gemma4_moe",
@@ -2063,7 +2029,6 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
-        xfail_reason=_KV_CACHE_WRITE_DROPPED,
     ),
     Case(
         "gemma4_vision_pool_proj",
@@ -2158,7 +2123,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Conv2d",
@@ -2173,7 +2137,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_BatchNorm2d",
@@ -2214,7 +2177,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Bottleneck",
@@ -2229,7 +2191,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_C3k",
@@ -2244,7 +2205,7 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_C3K_FAIL,
+        reject=_YOLO_C3K_REJECT,
     ),
     Case(
         "yolo26_Sequential",

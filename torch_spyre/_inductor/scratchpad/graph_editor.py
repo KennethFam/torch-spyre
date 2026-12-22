@@ -43,17 +43,117 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.lowering import clone as clone_lowering, lowerings
 
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import AllReduceKernel, FixedTiledLayout, WaitKernel
 from torch_spyre._inductor.loop_node import (
     all_ops,
+    flat_view,
     move_after,
     move_before,
     top_level_entry,
 )
-from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.op_spec import TensorWorkDivision
+from torch_spyre._inductor.pass_utils import origin_in_graph, inner_fn_fields
+
+# Stands in for the name an LX input clone gets when it is registered, so that
+# its loop can be examined before the graph is edited.
+_PREVIEW_CLONE_NAME = "lx_input_clone_preview"
+
+
+def _first_user(graph: GraphLowering, users: Sequence[Operation]) -> Operation | None:
+    """The first of ``users`` in the lowered order, whatever order they come in.
+
+    This is program order, used as a decision order and not as execution
+    (AGENTS.md, "Loop questions")."""
+    operations = flat_view(graph.operations)
+    return min(users, key=operations.index) if users else None
+
+
+def _unregistered_clone(
+    buffer: ComputedBuffer | TensorBox, metadata_source: Operation | IRNode | None
+) -> ComputedBuffer:
+    """A clone of ``buffer`` that the graph does not know about yet."""
+    assert isinstance(metadata_source, ComputedBuffer)
+    layout = buffer.layout
+    assert isinstance(layout, FixedTiledLayout)
+    clone = ComputedBuffer(
+        name=None,
+        layout=layout.unallocated_copy(),
+        data=clone_lowering(buffer).data.data,  # type: ignore[union-attr]
+    )
+    copy_op_metadata(metadata_source, clone)
+    return clone
+
+
+def input_clone_ownership(
+    clone: ComputedBuffer, lx_view: PerCoreView
+) -> TensorWorkDivision:
+    """The work division under which ``clone`` writes its LX copy as ``lx_view``.
+
+    ``lx_view`` is accepted from the input's readers, each through its own loop.
+    The clone loops over the input's own shape, so the same physical slices have
+    to be owned through that loop too, and by a split the scheduler can carry.
+    Raises ``ValueError`` or ``Unsupported`` when they are not.
+
+    Clone loops mirror their source/consumer symbols before Scheduler. Input
+    ownership therefore comes directly from the accepted physical view; never
+    rebuild its core order from index coefficients.
+    """
+    from torch_spyre._inductor.scratchpad.lx_relayout import work_division_from_view
+    from torch_spyre._inductor.work_division import padded_iteration_space
+
+    rw = op_read_writes(clone)
+    writes = [dep for dep in rw.writes if isinstance(dep, MemoryDep)]
+    if len(writes) != 1:
+        raise ValueError(
+            f"LX input clone must have exactly one indexed tensor write, got {len(writes)}"
+        )
+    layout = clone.layout
+    assert isinstance(layout, FixedTiledLayout)
+    ownership = work_division_from_view(
+        lx_view,
+        layout.device_layout.device_size,
+        device_coordinates(layout.device_layout, writes[0], None),
+        padded_iteration_space(clone),
+    )
+    if ownership is None:
+        raise ValueError("LX clone is missing its accepted physical ownership")
+    work_division_transport_indexes(
+        clone,
+        rw,
+        iteration_space_from_op(clone),
+        ownership.work_slices,
+        message_prefix="LX input clone:",
+    )
+    return ownership
+
+
+def preview_input_clone(
+    graph: GraphLowering, buffer: ComputedBuffer | TensorBox, users: Sequence[Operation]
+) -> ComputedBuffer:
+    """The clone ``push_allocation_with_clone`` would insert for graph input
+    ``buffer`` read by ``users``, built without editing the graph."""
+    clone = _unregistered_clone(buffer, _first_user(graph, users))
+    clone.name = _PREVIEW_CLONE_NAME
+    return clone
+
+
+def input_clone_view_failure(clone: ComputedBuffer, lx_view: PerCoreView) -> str | None:
+    """Why ``clone`` cannot write its LX copy as ``lx_view``, or ``None``.
+
+    Asked while LX placement is still a choice, so that an input whose clone
+    cannot own the view its readers accept stays in HBM.
+    """
+    try:
+        input_clone_ownership(clone, lx_view)
+    except (ValueError, Unsupported) as exc:
+        return str(exc)
+    return None
+
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -251,30 +351,19 @@ class GraphEditor:
             user.replace_input_with(buf_fx, new_fx_node)
         self.lowering.orig_gm.recompile()
 
-        layout = buffer.layout
-        assert isinstance(layout, FixedTiledLayout)
-        clone_layout = layout.unallocated_copy()
         # "First consumer" means first in the lowered order, not first in
         # ``buffer_users``: callers may pass consumers in any order (relayout
         # groups are name-sorted, so buf121 precedes buf59). A clone placed after
         # a consumer that reads it breaks the topological order the Scheduler
         # relies on.
-        operations = self.lowering.operations
-        first_user = min(buffer_users, key=operations.index) if buffer_users else None
+        first_user = _first_user(self.lowering, buffer_users)
         # Input buffers have no loop metadata, so input clones inherit it from
         # their consumer. Output clones inherit it from their producer.
         metadata_source = first_user if input else buffer
-        assert isinstance(metadata_source, ComputedBuffer)
-        clone_tb = clone_lowering(buffer)
-        new_com_buf = ComputedBuffer(
-            name=None,
-            layout=clone_layout,
-            data=clone_tb.data.data,  # type: ignore[union-attr]
-        )
+        new_com_buf = _unregistered_clone(buffer, metadata_source)
         new_com_buf.data.origins.add(new_fx_node)
         new_com_buf.origins.add(new_fx_node)
         new_com_buf.origin_node = new_fx_node
-        copy_op_metadata(metadata_source, new_com_buf)
         new_com_buf.name = self.lowering.register_buffer(new_com_buf)
         register_operation_after_graph_edit(self.lowering, new_com_buf)
         new_buf_name = new_com_buf.get_name()
@@ -285,42 +374,9 @@ class GraphEditor:
         metadata_owner = getattr(metadata_source, "iteration_space_ownership", None)
         if input:
             assert lx_view is not None
-            from torch_spyre._inductor.scratchpad.lx_relayout import (
-                work_division_from_view,
+            commit_tensor_work_division(
+                new_com_buf, input_clone_ownership(new_com_buf, lx_view)
             )
-            from torch_spyre._inductor.work_division import (
-                padded_iteration_space,
-            )
-
-            clone_writes = [
-                dep
-                for dep in op_read_writes(new_com_buf).writes
-                if isinstance(dep, MemoryDep)
-            ]
-            if len(clone_writes) != 1:
-                raise ValueError(
-                    "LX input clone must have exactly one indexed tensor write, "
-                    f"got {len(clone_writes)}"
-                )
-            clone_write = clone_writes[0]
-            clone_space = iteration_space_from_op(new_com_buf)
-            padded_space = padded_iteration_space(new_com_buf)
-            clone_ownership = work_division_from_view(
-                lx_view,
-                clone_layout.device_layout.device_size,
-                device_coordinates(clone_layout.device_layout, clone_write, None),
-                padded_space,
-            )
-            if clone_ownership is None:
-                raise ValueError("LX clone is missing its accepted physical ownership")
-            work_division_transport_indexes(
-                new_com_buf,
-                op_read_writes(new_com_buf),
-                clone_space,
-                clone_ownership.work_slices,
-                message_prefix="LX input clone:",
-            )
-            commit_tensor_work_division(new_com_buf, clone_ownership)
         else:
             clone_splits = {
                 sym: metadata_owner.work_slices.get(sym, 1) if metadata_owner else 1
@@ -400,7 +456,7 @@ class GraphEditor:
         same push only insert before or after existing entries, so the identity
         survives and a stale index cannot.
         """
-        operations = self.lowering.operations
+        operations = flat_view(self.lowering.operations)
         if lower_anchor is None and not input:
             # An output clone copies the buffer's final value, so it runs right
             # after the last op that writes it: the producer, or a later
@@ -435,7 +491,7 @@ class GraphEditor:
         failing here: it is then a writer only under its own name.
         """
         last = None
-        for op in self.lowering.operations:
+        for op in all_ops(self.lowering.operations):
             get_mutation_names = getattr(op, "get_mutation_names", None)
             mutated = get_mutation_names() if get_mutation_names else ()
             if op.get_name() == buf_name or buf_name in mutated:
@@ -460,13 +516,12 @@ class GraphEditor:
 
     @staticmethod
     def all_uses_are_rewritable(graph: GraphLowering, uses: list[int]) -> bool:
-        return all(
-            GraphEditor.is_rewritable_consumer(graph.operations[use]) for use in uses
-        )
+        operations = flat_view(graph.operations)
+        return all(GraphEditor.is_rewritable_consumer(operations[use]) for use in uses)
 
     @staticmethod
     def is_rewritable_consumer(op: Operation):
-        """An op that wraps a Pointwise or Reduction.
+        """An op that wraps a Pointwise, Scan or Reduction.
 
         We encounter a FallbackKernel with some frequency, and that would be really useful to
         support as well. But the straightforward approach doesn't work, i.e.,
@@ -481,12 +536,12 @@ class GraphEditor:
 
             inputs_kernel.get_free_symbol_uses.clear_cache(inputs_kernel)
 
-        So instead we just allow ops that wrap a Pointwise or Reduction.  The
+        So instead we just allow ops that wrap a Pointwise, Scan or Reduction.  The
         exceptions are the rewritable collectives and their waits in
         :meth:`replace_post_loop_accesses`, where that swap is the complete
         rewrite because their codegen reads only ``inputs[0]``.
         """
-        return hasattr(op, "data") and isinstance(op.data, Pointwise | Reduction)
+        return hasattr(op, "data") and isinstance(op.data, Pointwise | Scan | Reduction)
 
     @staticmethod
     def _sole_operand_name(op: Operation) -> str | None:
@@ -517,7 +572,7 @@ class GraphEditor:
     def is_repointable_access(op: Operation, name: str) -> bool:
         """Whether :meth:`replace_post_loop_accesses` can move ``op`` off ``name``.
 
-        A rewritable collective or a wait on ``name``, or a Pointwise/Reduction
+        A rewritable collective or a wait on ``name``, or a Pointwise/Scan/Reduction
         loop (whose loads are renamed) that does not write ``name`` in place:
         renaming its loads would leave it reading ``new`` and writing ``name``.
         """
@@ -618,8 +673,8 @@ class GraphEditor:
     def _replace_loop_input(
         self, old_loop: Operation, old_name: str, new_name: str
     ) -> None:
-        """Replace one buffer load in a pointwise or reduction loop."""
-        assert isinstance(old_loop.data, Pointwise | Reduction)
+        """Replace one buffer load in a pointwise, scan or reduction loop."""
+        assert isinstance(old_loop.data, Pointwise | Scan | Reduction)
         new_loop = self._create_loop_hack_inner_fn(
             old_loop.data, name_map={old_name: new_name}
         )
@@ -637,18 +692,22 @@ class GraphEditor:
 
     def _create_loop_hack_inner_fn(
         self,
-        old_loop: Pointwise | Reduction,
+        old_loop: Pointwise | Scan | Reduction,
         name_map: dict[str, str],
-    ) -> Pointwise | Reduction:
+    ) -> Pointwise | Scan | Reduction:
         """Use ops_handler to swap the name of buffers"""
 
-        def new_inner_fn(*args):
-            # Pointwise has 1 pos arg index while Reduction has 2, i.e. (index, rindex)
-            with V.set_ops_handler(self._NameSwapHandler(V.ops, name_map)):
-                return old_loop.inner_fn(*args)
+        def swap(fn):
+            def new_fn(*args):
+                # Pointwise has 1 pos arg index while Reduction has 2, i.e.
+                # (index, rindex); Scan takes one full index.
+                with V.set_ops_handler(self._NameSwapHandler(V.ops, name_map)):
+                    return fn(*args)
+
+            return new_fn
 
         kwargs = {k: getattr(old_loop, k) for k in old_loop.__dataclass_fields__.keys()}
-        kwargs["inner_fn"] = new_inner_fn
+        kwargs.update(inner_fn_fields(old_loop, swap(old_loop.inner_fn)))
         new_loop = old_loop.__class__(**kwargs)
         # Additional attr that are not included in dataclass_fields. NOTE it relies on a
         # special method to force reset attrs of a frozen dataclas, see ir.Loops.create()

@@ -14,15 +14,18 @@
 
 import collections
 import dataclasses
+import math
 import sympy
 import torch
 import torch.fx as fx
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
+    FlexibleLayout,
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.graph import GraphLowering
 from torch.fx.traceback import NodeSource, NodeSourceAction
@@ -32,13 +35,14 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.symbol import SymT, symbol_is_type
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import move_before
+from .loop_node import flat_view, move_before
 from .errors import Unsupported
 from .pass_utils import (
     replace_computed_buffer_body,
     origin_in_graph,
     patch_env,
     find_fx_node,
+    inner_fn_fields,
 )
 from .provenance import decompose_provenance
 from torch_spyre.constants import DEVICE_NAME
@@ -46,7 +50,9 @@ from torch_spyre.constants import DEVICE_NAME
 logger = get_inductor_logger("split_multi_ops")
 
 # Operations that don't perform computation but manage data flow
-_STRUCTURAL_OPS = frozenset({"load", "store", "get_index"})
+# A same-width to_dtype_bitcast changes only the dtype a value is read as, not
+# its bits, so it is no compute op of its own; see _TracingHandler.to_dtype_bitcast.
+_STRUCTURAL_OPS = frozenset({"load", "store", "get_index", "to_dtype_bitcast"})
 
 # Operations that involve dtype conversion
 _DTYPE_OPS = frozenset({"to_dtype", "convert_element_type"})
@@ -55,14 +61,28 @@ _DTYPE_OPS = frozenset({"to_dtype", "convert_element_type"})
 # via op_info["constants"] (not as 1-d tensor buffers) in SDSC codegen.
 # When the final op is one of these, intermediate constant ops must NOT be materialized
 # as SpyreConstantFallback buffers — they must remain as V.ops.constant() scalars so
-# SpyreOpFuncs.clamp / layernormscale / softplus can read them out of the RValue tree.
-_OPS_WITH_CONSTANT_ARGS = frozenset({"clamp", "layernormscale", "softplus"})
+# SpyreOpFuncs.clamp / layernormscale / rotlxori16 / shift_left / shift_right /
+# softplus can read them out of the RValue tree.
+_OPS_WITH_CONSTANT_ARGS = frozenset(
+    {"clamp", "layernormscale", "rotlxori16", "shift_left", "shift_right", "softplus"}
+)
 
 # Mapping of operation names to their FX graph targets when there is no 1-1 mapping.
 _OP_TARGET_TABLE = {
     "to_dtype": torch.ops.prims.convert_element_type.default,
     "convert_element_type": torch.ops.prims.convert_element_type.default,
 }
+
+
+def _constant_key(fill_value, dtype) -> tuple:
+    """Key of a materialized constant in a constant_map.
+
+    NaN is not equal to itself, so a NaN fill value would never find its own
+    entry. It is keyed by a string instead.
+    """
+    if isinstance(fill_value, float) and math.isnan(fill_value):
+        return ("nan", dtype)
+    return (fill_value, dtype)
 
 
 class _SplitOpsHandler(WrapperHandler):
@@ -82,7 +102,7 @@ class _SplitOpsHandler(WrapperHandler):
         self._constant_map = constant_map or {}
 
     def constant(self, fill_value, dtype):
-        key = (fill_value, dtype)
+        key = _constant_key(fill_value, dtype)
         if key in self._constant_map:
             # Load from the materialized constant buffer at index 0 (0-dim tensor)
             return super().load(self._constant_map[key], sympy.Integer(0))
@@ -203,6 +223,16 @@ class _TracingHandler:
 
         return _record
 
+    def to_dtype_bitcast(self, x, dtype, src_dtype):
+        """Record a bitcast: the same bits read as ``dtype``, not a compute op.
+
+        A split child that reads it gets an ``aten.view.dtype`` node of its source
+        (_make_intermediate_bufs); the final op keeps it in its own inner_fn.
+        """
+        vid = self._alloc_vid()
+        self.ops.append(("to_dtype_bitcast", vid, (x.vid,), {"dtype": dtype}))
+        return _Val(self, vid)
+
     def load(self, name, index):
         """Record a load operation from a named buffer.
 
@@ -264,12 +294,16 @@ class _TracingHandler:
         return self.constant(value, dtype)
 
 
-def _is_invalid_compute_op(op) -> bool:
+def _is_invalid_compute_op(op, allow_flexible=False) -> bool:
     if not isinstance(op, ComputedBuffer):
         return True
-    if not isinstance(op.data, (Pointwise, Reduction)):
+    if not isinstance(op.data, (Pointwise, Scan, Reduction)):
         return True
-    if not isinstance(op.layout, (FixedLayout, MutationLayoutSHOULDREMOVE)):
+    # An intermediate this pass lowered has not had its layout frozen yet.
+    layouts: tuple[type, ...] = (FixedLayout, MutationLayoutSHOULDREMOVE)
+    if allow_flexible:
+        layouts += (FlexibleLayout,)
+    if not isinstance(op.layout, layouts):
         return True
 
     return False
@@ -309,6 +343,26 @@ def _reads_a_size_symbol(expr) -> bool:
     """True if ``expr`` reads a size symbol (``s33``), a size given at each call."""
     free = getattr(sympy.sympify(expr), "free_symbols", ())
     return any(symbol_is_type(s, SymT.SIZE) for s in free)
+
+
+def lone_cast_target(op):
+    """``convert_element_type`` if ``op``'s body computes one cast and nothing else.
+
+    split_multi_ops stamps each cast it splits out of a multi-op body with
+    ``convert_element_type`` (``_OP_TARGET_TABLE``), but leaves a single-op body
+    alone (``_skip_splitting``), so a lone cast keeps its lowering's origin. This
+    names the op for that case, so that layout propagation can treat the buffer
+    as the conversion it is whatever lowering built it. None otherwise.
+    """
+    if not isinstance(op.data, Pointwise):
+        return None
+    trace = _trace_inner_fn(op)
+    if not trace:
+        return None
+    compute_ops = _get_compute_ops(trace)
+    if len(compute_ops) != 1 or compute_ops[0][0] not in _DTYPE_OPS:
+        return None
+    return _OP_TARGET_TABLE[compute_ops[0][0]]
 
 
 def _resolve_fx_target(op_name):
@@ -416,6 +470,13 @@ def _trace_inner_fn(op):
                 r_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(r_ranges)))
                 # Reduction inner_fn expects (index, rindex)
                 op.data.inner_fn(syms, r_syms)
+            elif isinstance(op.data, Scan):
+                # A Scan's inner_fn takes one full index; its reindex splices the
+                # scan symbol in among the pointwise ones.
+                s_syms = [
+                    sympy.Symbol(f"_s{k}") for k in range(len(op.data.scan_ranges))
+                ]
+                op.data.inner_fn(op.data.reindex(syms, s_syms))
             else:
                 op.data.inner_fn(syms)
     except Exception:
@@ -531,7 +592,7 @@ def _lower_fx_node(node, gl, ops, before):
     # host fallback it is the MultiOutput, registered after its FallbackKernel.
     # new_ops below holds all of them, so the whole group moves together.
     buf = tb.data.data
-    new_ops = [gl.operations[i] for i in range(start, len(gl.operations))]
+    new_ops = gl.operations[start:]
     for new_op in new_ops:
         move_before(ops, before, new_op)
     gl.name_to_buffer[buf.get_name()] = buf
@@ -552,6 +613,7 @@ def _make_intermediate_bufs(
     orig_node,
     orig_buffer,
     final_op_name="",
+    bitcasts=None,
 ) -> tuple[dict[tuple, str], dict[str, collections.deque]]:
     """Create intermediate buffers for operations.
 
@@ -583,8 +645,9 @@ def _make_intermediate_bufs(
         constant_map: Mapping from (fill_value, dtype) to materialized constant buffer name
         op_queues: Mapping from op_name to deque of materialized buffer names in trace order
     """
-    constant_map: dict[tuple[float, torch.dtype], str] = {}
+    constant_map: dict[tuple, str] = {}
     op_queues: dict[str, collections.deque] = {}
+    bitcast_nodes: dict[int, torch.fx.Node] = {}
     for op_name, vid, inputs, kwargs in intermediate_ops:
         out_dtype = vid_to_dtype.get(vid, layout.dtype)
 
@@ -599,8 +662,9 @@ def _make_intermediate_bufs(
             out_dtype = kwargs.get("dtype", layout.dtype)
             # Reuse an already-materialized buffer for duplicate (value, dtype) pairs
             # rather than creating a second identical SpyreConstantFallback.
-            if (fill_value, out_dtype) in constant_map:
-                vid_to_bufname[vid] = constant_map[(fill_value, out_dtype)]
+            key = _constant_key(fill_value, out_dtype)
+            if key in constant_map:
+                vid_to_bufname[vid] = constant_map[key]
                 continue
             with gl.graph.inserting_before(orig_node):
                 new_node = gl.graph.create_node(
@@ -635,7 +699,7 @@ def _make_intermediate_bufs(
             buf_name = new_buf.get_name()
             vid_to_bufname[vid] = buf_name
             # Track this materialized constant for the handler's constant_map.
-            constant_map[(fill_value, out_dtype)] = buf_name
+            constant_map[key] = buf_name
             continue
 
         if op_name == "index_expr" and _reads_a_size_symbol(kwargs["_p0"]):
@@ -647,9 +711,24 @@ def _make_intermediate_bufs(
             )
 
         def assert_fx_node(v):
+            if bitcasts and v in bitcasts:
+                return _bitcast_fx_node(v)
             if (_node := find_fx_node(vid_to_bufname[v], gl)) is not None:
                 return _node
             raise KeyError(f"No FX node for {vid_to_bufname[v]}")
+
+        def _bitcast_fx_node(v):
+            if v not in bitcast_nodes:
+                src, dtype = bitcasts[v]
+                src_node = assert_fx_node(src)
+                with gl.graph.inserting_before(orig_node):
+                    node = gl.graph.create_node(
+                        "call_function", torch.ops.aten.view.dtype, (src_node, dtype)
+                    )
+                node.meta["val"] = src_node.meta["val"].view(dtype)
+                gl.env[node] = gl.run_node(node)
+                bitcast_nodes[v] = node
+            return bitcast_nodes[v]
 
         input_nodes = [assert_fx_node(v) for v in inputs]
         target = _resolve_fx_target(op_name)
@@ -758,7 +837,7 @@ def _patch_original_buf(
             with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues, _lr)):
                 return _orig(*args)
 
-    new_data = dataclasses.replace(op.data, inner_fn=new_inner_fn)
+    new_data = dataclasses.replace(op.data, **inner_fn_fields(op.data, new_inner_fn))
     # Preserve origins from the original data object (dataclasses.replace creates
     # a fresh object with empty origins; we must restore it).
     object.__setattr__(new_data, "origins", op.data.origins)
@@ -894,9 +973,29 @@ def split_multi_ops(graph: GraphLowering):
 
     patch_env(gl)
 
-    operations = graph.operations
-    for op in list(operations):
-        if _is_invalid_compute_op(op):
+    operations = flat_view(graph.operations)
+    pending = collections.deque(operations)
+    # Track operations by name, not id(). A split replaces the op it splits with
+    # a new object of the same name, which must not be queued again, and the id
+    # of a freed object can be reused by a new one.
+    known = {o.get_operation_name() for o in operations}
+    known_len = len(operations)
+    added_names: set[str] = set()
+    while True:
+        # An intermediate lowered by a split can itself be a multi-op body: an
+        # int32 -> float16 cast lowers to int32 -> float32 -> float16. Split the
+        # operations a split added as well, before moving on.
+        if len(operations) != known_len:
+            added = [o for o in operations if o.get_operation_name() not in known]
+            known.update(o.get_operation_name() for o in added)
+            added_names.update(o.get_operation_name() for o in added)
+            pending.extendleft(reversed(added))
+            known_len = len(operations)
+        if not pending:
+            break
+        op = pending.popleft()
+        allow_flexible = op.get_operation_name() in added_names
+        if _is_invalid_compute_op(op, allow_flexible=allow_flexible):
             continue
 
         trace = _trace_inner_fn(op)
@@ -983,6 +1082,11 @@ def split_multi_ops(graph: GraphLowering):
             orig_node,
             op,
             final_op_name=final_op_name,
+            bitcasts={
+                vid: (inputs[0], kwargs["dtype"])
+                for name, vid, inputs, kwargs in trace
+                if name == "to_dtype_bitcast"
+            },
         )
 
         # Redirect the loads that only the new intermediates used. This removes

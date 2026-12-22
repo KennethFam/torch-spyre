@@ -28,13 +28,15 @@ from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
     CoreDivisionBuffer,
     RelayoutCharge,
-    TileAxis,
-    TileSpec,
     cost_expr_record,
     solved_bindings,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
 )
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
@@ -51,13 +53,16 @@ def _buffers():
         "P",
         64,
         [0, 2],
-        core_divisions=[CoreDivision(splits={1: 4}), CoreDivision(splits={0: 4})],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={1: 4}),
+            CoreDivisionAndTiling(splits={0: 4}),
+        ],
     )
     c = CoreDivisionBuffer(
         "C",
         64,
         [1, 2],
-        core_divisions=[CoreDivision(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
         parents=["P"],
         cd_parent_relayouts={
             "P": [
@@ -105,7 +110,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         "T",
         64,
         [0, 1],
-        core_divisions=[CoreDivision(splits={d1: 2}, tiling=tiling)],
+        core_divisions=[CoreDivisionAndTiling(splits={d1: 2}, tiling=tiling)],
         division_space=space,
     )
     t.address, t.chosen_division = 0, 0
@@ -125,7 +130,10 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
         "T",
         640,
         [0, 1],
-        core_divisions=[CoreDivision(), CoreDivision(splits={1: 2}, tiling=tiling)],
+        core_divisions=[
+            CoreDivisionAndTiling(),
+            CoreDivisionAndTiling(splits={1: 2}, tiling=tiling),
+        ],
     )
     t.padded_extents = {0: (10, 10)}
     t.tile_sizes = {tiling: 256}
@@ -362,10 +370,10 @@ def _tied_buffer(name="T"):
         64,
         [0, 1],
         core_divisions=[
-            CoreDivision(),
-            CoreDivision(splits={1: 2}),
-            CoreDivision(splits={1: 4}),
-            CoreDivision(splits={0: 2, 1: 2}),
+            CoreDivisionAndTiling(),
+            CoreDivisionAndTiling(splits={1: 2}),
+            CoreDivisionAndTiling(splits={1: 4}),
+            CoreDivisionAndTiling(splits={0: 2, 1: 2}),
         ],
         residency_reason="no consumer reads it from LX",
     )
@@ -410,3 +418,50 @@ def test_a_record_without_a_tiebreak_says_so():
     c.address, c.chosen_division = 16, 0
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
     assert rec["core_tiebreak"] is None
+    assert rec["tile_tiebreak"] is None
+
+
+def _tiled_buffer():
+    """A buffer offered 2 or 8 tiles on dim 0, as a span-overflow menu is."""
+    return CoreDivisionBuffer(
+        "tiled",
+        64,
+        [0, 1],
+        core_divisions=[
+            CoreDivisionAndTiling(tiling=TileSpec((TileAxis(host_dim=0, count=count),)))
+            for count in (2, 8)
+        ],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def test_the_tile_tiebreak_charges_each_extra_trip():
+    buffer = _tiled_buffer()
+    per_trip = CostParams().extra_tile_tiebreak_ns
+    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    (count,) = buffer.sym_tile_counts.values()
+    assert term.free_symbols == {count}
+    assert float(term.xreplace({count: 8})) == pytest.approx(7 * per_trip)
+    # Under a nanosecond per op at the most trips a tiling level offers (64),
+    # and one idle core still outweighs one trip.
+    assert 0 < float(term.xreplace({count: 64})) < 1.0
+    assert CostParams().idle_core_tiebreak_ns > per_trip
+
+
+def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
+    from torch_spyre._inductor.scratchpad import allocator
+
+    monkeypatch.setattr(
+        allocator, "_COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
+    )
+    assert CoOptimizingAllocator._extra_tile_tiebreak([_tiled_buffer()]) == 0
+
+
+def test_the_record_lists_the_tile_tiebreak_apart():
+    buffer = _tiled_buffer()
+    buffer.address, buffer.chosen_division = 0, 1
+    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    rec = cost_expr_record(term, [], [buffer], CostParams(), tile_tiebreak=term)
+    per_trip = CostParams().extra_tile_tiebreak_ns
+    assert rec["tile_tiebreak"]["value_ns"] == pytest.approx(7 * per_trip)
+    assert rec["objective_ns"] == rec["tile_tiebreak"]["value_ns"]

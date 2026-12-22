@@ -21,6 +21,7 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 from enum import Enum
 
@@ -80,8 +81,9 @@ class LifetimeBoundBuffer:
     buffer written and read by the same op, i.e. with a single live tick, and
     would let such a buffer pass as an in-place parent.
 
-    ``start_time`` and ``end_time`` are convenience properties derived from
-    ``uses`` and widened by optional counted-loop lifetime overrides.
+    ``start_time`` and ``end_time`` are convenience properties: the bounds of
+    ``lifetime`` when it is set (the buffer's interval, which a loop can widen
+    past ``uses``), and otherwise the span of ``uses`` itself.
     """
 
     name: str
@@ -97,11 +99,15 @@ class LifetimeBoundBuffer:
     # ``residency_reason`` when the solve may tile the op: the solver keeps the
     # buffer out of LX unless it chooses a tiling for it.
     untiled_bar: Optional[str] = None
-    # Optional lifetime bounds for storage reused by a counted loop. Keep these
-    # separate from ``uses``: they change address overlap, but must not
-    # manufacture reads or inflate residency/spill benefit.
-    lifetime_start_override: Optional[int] = None
-    lifetime_end_override: Optional[int] = None
+    # The buffer's lifetime as ``(first tick, exclusive end)``, which a counted
+    # loop can widen past ``uses`` (a value read inside a loop stays alive
+    # through it). ``None`` means the lifetime is the uses' own span. Keep it
+    # separate from ``uses``: it changes address overlap, but must not
+    # manufacture reads or inflate residency/spill benefit. The lifetime must
+    # contain ``uses``: whoever reassigns ``uses`` must rebuild ``lifetime``
+    # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
+    # the uses given at construction).
+    lifetime: Optional[tuple[int, int]] = None
     # Buffers that must be placed atomically with this one. Despite the name,
     # this is one-to-many: only the group root carries the complete partner list.
     paired_with: list["LifetimeBoundBuffer"] = field(
@@ -116,6 +122,11 @@ class LifetimeBoundBuffer:
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
+    # The reads residency would serve, loop trips included
+    # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
+    # ``None`` (a buffer not built by the allocator) falls back to the flat count;
+    # see :attr:`residency_reads`.
+    served_reads: Optional[int] = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         # Not also asserted non-empty: buffers are sometimes registered before
@@ -131,16 +142,15 @@ class LifetimeBoundBuffer:
             f"buffer {self.name} has uses={self.uses}, which is not strictly "
             "increasing; uses carries one distinct index per accessing operation"
         )
-        if self.lifetime_start_override is not None and self.uses:
-            assert self.lifetime_start_override <= self.uses[0], (
-                f"buffer {self.name} has lifetime_start_override="
-                f"{self.lifetime_start_override} after nominal start {self.uses[0]}"
+        if self.lifetime is not None and self.uses:
+            start, end = self.lifetime
+            assert start <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after nominal start {self.uses[0]}"
             )
-        if self.lifetime_end_override is not None and self.uses:
-            assert self.lifetime_end_override >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime_end_override="
-                f"{self.lifetime_end_override} before nominal exclusive end "
-                f"{self.uses[-1] + 1}"
+            assert end >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before nominal exclusive end {self.uses[-1] + 1}"
             )
 
     @property
@@ -150,24 +160,45 @@ class LifetimeBoundBuffer:
         (a graph input) every use is a read.  Exact because ``uses`` holds one
         distinct index per accessing op.
 
-        This counts the buffer's reads, not the reads residency would save: an
-        input's first read is the clone-in that pinning cannot avoid, so a cost
-        model has to discount it separately (see
-        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
-        the transient empty-``uses`` state described in :meth:`__post_init__`.
+        This counts the accessing ops, not the reads residency would save: it
+        counts an input's clone-in, and a read inside a loop once however many
+        trips it runs. The cost models price :attr:`residency_reads` instead.
+        The ``max`` only guards the transient empty-``uses`` state described in
+        :meth:`__post_init__`.
         """
         return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
 
     @property
+    def residency_reads(self) -> int:
+        """The reads residency would serve from LX: :attr:`served_reads` when the
+        allocator set it (a read inside a loop counts each trip it re-reads the
+        same data), else :attr:`read_count` less an input's clone-in, which
+        pinning cannot avoid."""
+        if self.served_reads is not None:
+            return self.served_reads
+        return max(0, self.read_count - (1 if self.first_use_is_read else 0))
+
+    @property
     def start_time(self) -> int:
-        nominal = self.uses[0]
-        override = self.lifetime_start_override
-        return min(nominal, override if override is not None else nominal)
+        if self.lifetime is not None:
+            assert self.lifetime[0] <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after its first use {self.uses[0]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
+            return self.lifetime[0]
+        return self.uses[0]
 
     @property
     def end_time(self) -> int:
-        nominal = self.uses[-1] + 1
-        return max(nominal, self.lifetime_end_override or nominal)
+        if self.lifetime is not None:
+            assert self.lifetime[1] >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before its last use {self.uses[-1]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
+            return self.lifetime[1]
+        return self.uses[-1] + 1
 
     @property
     def min_footprint(self) -> int:
@@ -183,162 +214,15 @@ class LifetimeBoundBuffer:
         return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
 
 
-@dataclass(frozen=True)
-class TileAxis:
-    """One coarse-tiling level.
-
-    ``host_dim`` is a *positional* index: into ``op_out_coords(op)`` for an
-    output axis, or into the op's ordered reduction loop variables (see
-    :func:`wsr.coarse_tile.reduction_loop_vars`) for a reduction axis.
-    ``is_reduction`` selects which frame ``host_dim`` indexes. ``count`` is the
-    split factor -- how many equal tiles the axis is cut into.
-    """
-
-    host_dim: int
-    count: int
-    is_reduction: bool = False
-
-
-@dataclass(frozen=True)
-class TileSpec:
-    """An ordered, outermost-first tuple of :class:`TileAxis` levels.
-
-    Ordered -- where the core-division splits are dicts and so order-free --
-    because tile levels *nest*: swapping two levels is a different plan. Frozen
-    and hashable. The empty spec is *untiled*, and is the inert default every
-    :class:`CoreDivision` carries unless a solver chose otherwise.
-    """
-
-    axes: tuple[TileAxis, ...] = ()
-
-    @property
-    def is_untiled(self) -> bool:
-        return not self.axes
-
-    @property
-    def depth(self) -> int:
-        """Number of nested tile levels."""
-        return len(self.axes)
-
-    @property
-    def tile_count(self) -> int:
-        """Total number of loop tiles across every level (all axes)."""
-        return math.prod(a.count for a in self.axes)
-
-    @property
-    def level_counts(self) -> tuple[int, ...]:
-        """Trip count of each level, outermost first: the loop nest alone,
-        without the dims it tiles. ``host_dim`` is positional in each op's own
-        output, so two specs can be equal and tile different dims of a buffer
-        they share, or differ and tile the same one. Ops therefore share a loop
-        group on equal nests (``derive_tiling_groups``), and whether a consumer
-        reads its producer tile by tile is checked per edge."""
-        return tuple(a.count for a in self.axes)
-
-    @property
-    def output_tile_count(self) -> int:
-        """Product of the split factors over output (non-reduction) axes only.
-
-        This is the factor by which a tiled op's own per-tile scratch shrinks,
-        and so the factor :attr:`CoreDivisionBuffer.min_footprint` divides by. A
-        reduction-tiled level does *not* shrink that buffer -- the op's own
-        output is the accumulator, which keeps the full output extent -- so
-        reduction axes are excluded here even though they count in
-        :attr:`tile_count`.
-        """
-        return math.prod(a.count for a in self.axes if not a.is_reduction)
-
-    def count_for(self, key: tuple[int, bool]) -> int:
-        """Total split factor this spec puts on the axis ``key``, a
-        ``(host_dim, is_reduction)`` pair; 1 for an axis it does not tile."""
-        return math.prod(
-            a.count for a in self.axes if (a.host_dim, a.is_reduction) == key
-        )
-
-    @property
-    def is_clean(self) -> bool:
-        """True when no reduction axis is tiled, so every tile produces a
-        finished slice of the output rather than a partial accumulation.
-
-        Landed with stage 1 and removed again by #4519 as unused; the
-        solver-driven tiling path in ``CoOptimizingAllocator._tiling_candidates``
-        is the caller that makes it live, and it is the single filter that keeps
-        reduction tilings (numerically fragile on e.g. softmax's max/sum) out of
-        the candidate menu."""
-        return not any(a.is_reduction for a in self.axes)
-
-    @property
-    def label(self) -> str:
-        if not self.axes:
-            return "untiled"
-        return "/".join(
-            f"{'~' if a.is_reduction else ''}d{a.host_dim}:{a.count}" for a in self.axes
-        )
-
-
-@dataclass
-class CoreDivision:
-    """One permissible core-division of a buffer's producing op.
-
-    ``splits`` is keyed by the producer's iteration symbols -- one entry per
-    axis with a split factor.
-    ``reduction_syms`` names the subset of those keys that split a reduction
-    axis rather than an output axis.
-    ``tiling`` pairs a coarse tiling onto this division as one candidate. The
-    empty :class:`TileSpec` is untiled and inert.
-    ``tile_splits`` is that tiling in the keys ``splits`` uses: one
-    ``(iteration symbol, trip count)`` per level, outermost first. A tiling is
-    a split in time the way a core division is a split in space, so a view can
-    carry both and be matched the same way. Empty when untiled.
-    """
-
-    splits: dict[sympy.Symbol, int] = field(default_factory=dict)
-    reduction_syms: frozenset[sympy.Symbol] = field(default_factory=frozenset)
-    tiling: TileSpec = field(default_factory=TileSpec)
-    tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
-
-    @property
-    def cores_used(self) -> int:
-        return math.prod(self.splits.values())
-
-    @property
-    def output_splits(self) -> dict[sympy.Symbol, int]:
-        return {s: v for s, v in self.splits.items() if s not in self.reduction_syms}
-
-    @property
-    def reduction_splits(self) -> dict[sympy.Symbol, int]:
-        return {s: v for s, v in self.splits.items() if s in self.reduction_syms}
-
-    @property
-    def output_partition(self) -> int:
-        """How many cores the output buffer is sliced across."""
-        return math.prod(self.output_splits.values())
-
-    @property
-    def label(self) -> str:
-        """Human-readable rendering of this division's splits, e.g.
-        ``"s0/4 ~s1/2"`` (output split by 4 on symbol 0, reduction split by 2
-        on symbol 1), or ``"whole"`` for the untouched, undivided candidate."""
-        out = ",".join(
-            f"s{s}/{f}"
-            for s, f in sorted(self.output_splits.items(), key=lambda i: str(i[0]))
-        )
-        red = ",".join(
-            f"~s{s}/{f}"
-            for s, f in sorted(self.reduction_splits.items(), key=lambda i: str(i[0]))
-        )
-        return " ".join(p for p in (out, red) if p) or "whole"
-
-
 @dataclass
 class CoreDivisionBuffer(LifetimeBoundBuffer):
     """A :class:`LifetimeBoundBuffer` carrying the joint core-division metadata
 
-    The placement-only solvers (greedy/first-fit/best-fit) never look at these
+    The placement-only solvers (first-fit/best-fit) never look at these
     fields, so they stay on this subclass rather than the shared base.
     """
 
-    core_divisions: list[CoreDivision] = field(default_factory=list)
+    core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
     # Producer buffer names; defines the producer->consumer edges for matching.
     parents: list[str] = field(default_factory=list[str])
     # parent_buf_name -> (parent_div_idx, this_div_idx) pairs that induce the
@@ -380,7 +264,8 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     op_position: Optional[int] = None
     # Parent name -> whether this buffer's op reads that computed parent tile
     # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
+    # (``derive_tiling_groups``). Filled only where the solver chooses tilings,
+    # off its split space or off the menu.
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
     # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
@@ -418,10 +303,12 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         """How far :meth:`padded_extent` runs past the device extent: 0 unless
         ``tiling`` divides output range ``host_dim`` unevenly, and then less
         than the tile count, since ``count * ceil(extent / count) < extent +
-        count`` and the device extent holds the range. That bound is why the
-        cost model's symbol (:attr:`sym_paddings`) is this rather than the
-        padded extent: a CP-SAT product over the padded extent of a long dim
-        passes the solver's integer bound."""
+        count`` and the device extent holds the range. The cost model's symbol
+        (:attr:`sym_paddings`) is this rather than the padded extent. That was
+        chosen for the bound, when CP-SAT multiplied solver variables and a
+        product over the padded extent of a long dim passed its integer bound;
+        the table lowering computes the term in floating point before the
+        solve and needs no such bound."""
         _, device = self.padded_extents[host_dim]
         return self.padded_extent(host_dim, tiling) - device
 
@@ -557,9 +444,9 @@ class RelayoutCharge(sympy.Function):
     5789 copies made a 39,948-term objective and 183 to 305 s of rewriting
     before the solver saw it. As a single function node the term is opaque to
     the rewrite passes and each engine lowers it in its own vocabulary: CP-SAT
-    as one ``element`` lookup plus a charge reified on residency
-    (``_SympyExprToCpSat._print_RelayoutCharge``), ``lambdify`` through
-    :meth:`_imp_`. The table is indexed by the source's division index and an
+    as one list on the source's division gated by residency
+    (``TableLowering._print_RelayoutCharge`` in ``cpsat_table_lowering.py``),
+    ``lambdify`` through :meth:`_imp_`. The table is indexed by the source's division index and an
     index past its end reads 0 (an unpriced division, which the engine forbids
     while the copy is resident anyway).
 
@@ -646,6 +533,7 @@ def cost_expr_record(
     *,
     context: dict | None = None,
     core_tiebreak: sympy.Expr | None = None,
+    tile_tiebreak: sympy.Expr | None = None,
 ) -> dict:
     """One dump record for a solved co-optimized graph: the objective's
     per-bundle terms and relayout charges as ``sympy.srepr`` strings (lossless,
@@ -670,6 +558,8 @@ def cost_expr_record(
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
     ``objective_ns`` exceeds the bundle and relayout terms by its value.
+    ``tile_tiebreak`` is its two tiling terms (extra tiles, then the tiling
+    first on the menu), recorded the same way.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets
@@ -744,6 +634,12 @@ def cost_expr_record(
         else {
             "expr": sympy.srepr(sympy.sympify(core_tiebreak)),
             "value_ns": _evaluate(core_tiebreak, bindings),
+        },
+        "tile_tiebreak": None
+        if tile_tiebreak is None
+        else {
+            "expr": sympy.srepr(sympy.sympify(tile_tiebreak)),
+            "value_ns": _evaluate(tile_tiebreak, bindings),
         },
         "priced_relayouts": priced_relayouts,
         # Reading why a division was chosen needs the alternatives it was
@@ -971,7 +867,7 @@ def build_relayout_copy(
         uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
         # A copy has no reduction axis.
         core_divisions=[
-            CoreDivision(
+            CoreDivisionAndTiling(
                 splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
             )
         ],
@@ -1095,10 +991,7 @@ class MemoryPlanSolver(ABC):
     @classmethod
     @abstractmethod
     def chooses_tilings(cls) -> bool:
-        """Chooses each op's coarse tiling jointly with its core division. With
-        ``linear_cost_only`` too, the allocator hands it no cost expression
-        while ``auto_coarse_tiling`` is on: the cost model cannot score tile
-        size or cut count."""
+        """Chooses each op's coarse tiling jointly with its core division."""
 
     @classmethod
     @abstractmethod
@@ -1109,9 +1002,14 @@ class MemoryPlanSolver(ABC):
 
     @classmethod
     @abstractmethod
-    def linear_cost_only(cls) -> bool:
-        """Can only minimize a cost expression that lowers to linear terms, so
-        the objective must avoid the cost model's fractional powers."""
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Ranks the tilings of the ``auto_coarse_tiling`` search by the cost
+        expression it is handed. A solver that chooses tilings and answers
+        False ranks them by an objective of its own and sets the expression
+        aside, so with ``auto_coarse_tiling`` on the allocator builds it none.
+        With it off the allocator builds the expression for every joint
+        solver, whatever this answers: the tilings of a span-overflow menu are
+        priced by it."""
 
     _CAPABILITIES = (
         "supports_paired_buffers",
@@ -1119,7 +1017,7 @@ class MemoryPlanSolver(ABC):
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
-        "linear_cost_only",
+        "ranks_auto_tilings_by_cost",
     )
 
     def __init_subclass__(cls, **kwargs) -> None:
@@ -1144,8 +1042,8 @@ class MemoryPlanSolver(ABC):
             ("decides_lx_relayouts", "chooses_core_divisions"),
             ("generates_divisions", "chooses_core_divisions"),
             ("chooses_tilings", "chooses_core_divisions"),
-            ("linear_cost_only", "chooses_core_divisions"),
             ("tilings_from_menu", "chooses_tilings"),
+            ("ranks_auto_tilings_by_cost", "chooses_tilings"),
         ):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")

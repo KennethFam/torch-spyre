@@ -14,7 +14,6 @@
 
 
 import operator
-import os
 import logging
 import math
 import sys
@@ -28,7 +27,8 @@ import torch
 import torch._inductor.ir as ir
 import torch._inductor.lowering as lowering
 from torch._inductor.ir import Pointwise, Reduction, StorageBox
-from torch._inductor.virtualized import V
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.virtualized import V, ops
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.customops  # noqa: F401
@@ -43,15 +43,22 @@ from .constants import (
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
     COPY_BACK_CANDIDATE_ATTR,
+    COUNT_NON_ZERO_DIV_CEIL_OP,
+    COUNT_NON_ZERO_ROUND_UP_OP,
     DEPTHWISE_CONV2D_OP,
+    FP16_COUNT_NON_ZERO_MAX_CONSTANT,
+    FP16_COUNT_NON_ZERO_MAX_REDUCED,
     FP16_MIN,
     MAXPOOL2D_OP,
+    NON_ZERO_POS_TO_IDX_MAX_LEN,
+    NON_ZERO_POS_TO_IDX_MAX_LEN_FP32,
     DEVICE_NAME,
     DLFLOAT16_MAX,
     FP8_E4M3FN_MAX,
     QUANTSCALEPERTOKENFP8_CLIP_MAX,
     QUANTSCALEPERTOKENFP8_CLIP_MIN,
     QUANTSCALEPERTOKENFP8_OP,
+    check_bit_view,
 )
 from .errors import Unsupported
 from .ir import (
@@ -59,6 +66,7 @@ from .ir import (
     AllReduceKernel,
     AllToAllKernel,
     BroadcastKernel,
+    FixedTiledLayout,
     SpyreConstantFallback,
     SpyreEmptyFallback,
     ReduceScatterKernel,
@@ -167,7 +175,7 @@ def register_fallback_over_decomp(fallback_ops):
     Checking both tables closes the gap where an overload is present in the
     global post-autograd table (e.g. via ``_refs`` registrations) but absent
     from Inductor's decomposition table — which is what caused the CI guard to
-    fire for ``cumsum`` and ``bitwise_xor`` after Spyre unregistered those lowerings.
+    fire for ``cumsum`` after Spyre unregistered its lowering.
     """
     added = []
     for op in fallback_ops:
@@ -352,6 +360,30 @@ def _ensure_synthetic_origin(result, target, args: tuple) -> None:
     with V.fake_mode:
         fx_node.meta["val"] = ir.ir_node_to_tensor(result)
     V.graph.env[fx_node] = result
+
+
+def _spyre_pointwise(op, *inputs, consts=(), dtype=None):
+    """A pointwise ``spyre::`` op over broadcast ``inputs``, with constant args.
+
+    The result has ``dtype``, or the first input's dtype when it is None.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    inputs = lowering.broadcast_tensors(*inputs)
+    loaders = [x.make_loader() for x in inputs]
+
+    def inner_fn(index):
+        return fn(*(load(index) for load in loaders), *consts)
+
+    pw = Pointwise.create(
+        device=inputs[0].get_device(),
+        dtype=dtype or inputs[0].get_dtype(),
+        inner_fn=inner_fn,
+        ranges=inputs[0].get_size(),
+        origin_node=inputs[0].get_origin_node(),
+        traceback=inputs[0].get_traceback(),
+    )
+    pw.realize()
+    return pw
 
 
 # type_promotion_kind=None: the default promotion casts both operands to their
@@ -712,12 +744,11 @@ def lower_depthwise_conv2d(x, w, stride, padding, dilation, groups):
             f"Input and output channels and groups should all be equal for depthwiseconv2d: {C_in}, {C_out}, {groups}"
         )
 
-    if tuple(padding) != (0, 0):
-        raise Unsupported(
-            f"Depthwise conv2d currently only supports zero padding; got padding={padding}. "
-            "Support for non-zero padding requires changes to the Spyre runtime to handle "
-            "non-zero tensor allocation addresses."
-        )
+    # Non-zero padding is NOT materialized: the input stays unpadded in HBM and
+    # the backend fills the LX pad lanes on chip (codegen emits "padded_nozeropad"
+    # plus the paddingSizes_ window entries, exactly as for a padded pool). The
+    # DSC handles the symbolic start address of a core slice that starts after
+    # the front pad (addConstOffsetToStartAddr in deeptools).
 
     if tuple(dilation) != (1, 1):
         raise Unsupported(
@@ -868,7 +899,7 @@ def lower_layernormscale(x, eps):
     return pw
 
 
-def _topk_reduction_kwargs(x, k, dim):
+def _topk_reduction_kwargs(x, k, dim, dst_dtype=None):
     """Build Reduction.create kwargs for topk along an arbitrary dim/rank.
 
     Unlike a normal reduction, topk keeps `k` elements along the reduced
@@ -891,7 +922,7 @@ def _topk_reduction_kwargs(x, k, dim):
 
     return dict(
         device=x.get_device(),
-        dst_dtype=x.get_dtype(),
+        dst_dtype=dst_dtype or x.get_dtype(),
         src_dtype=x.get_dtype(),
         inner_fn=inner_fn,
         ranges=ranges,
@@ -899,12 +930,99 @@ def _topk_reduction_kwargs(x, k, dim):
     )
 
 
+@contextmanager
+def _scan_feature_enabled():
+    """Let ``ir.Scan.create`` run for this lowering only.
+
+    ``Scan.create`` returns ``None`` unless the backend advertises
+    ``BackendFeature.SCAN``. Advertising it for the whole graph would let stock
+    lowerings such as ``cumprod`` and ``logcumsumexp`` build scans that Spyre
+    cannot emit. Today they fall back to aten, so the feature is switched on
+    only while this op's scan is built.
+    """
+    graph = V.graph
+    original = graph.has_feature
+    had_override = "has_feature" in vars(graph)
+
+    def has_feature(device, feature):
+        return feature == BackendFeature.SCAN or original(device, feature)
+
+    graph.has_feature = has_feature  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        # Put back the earlier instance override, or drop ours so the class
+        # method shows through again.
+        if had_override:
+            graph.has_feature = original  # type: ignore[method-assign]
+        else:
+            del graph.has_feature
+
+
+@register_spyre_lowering(torch.ops.spyre.non_zero_pos_to_idx)
+def lower_non_zero_pos_to_idx(x, dim, padval):
+    """Lower to a plain ``ir.Scan`` along ``dim``; the output keeps x's shape.
+
+    The scan axis is carried by the scan symbol in the load/store index; see
+    ``pass_utils.scan_axis`` / ``find_scan_var`` for how the passes recover it.
+    """
+
+    def combine_fn(a_tuple, b_tuple):
+        (a,) = a_tuple
+        (b,) = b_tuple
+        return (ops.non_zero_pos_to_idx(a, b, padval),)
+
+    axis = lowering._validate_dim(x, dim)
+    scan_len = x.get_size()[axis]
+    if not isinstance(scan_len, (int, sympy.Integer)):
+        raise Unsupported(f"non_zero_pos_to_idx: dynamic scan dim size {scan_len}")
+    # The counter lives in the input dtype, so the limit is the largest integer
+    # that dtype holds exactly on the device: 1024 in fp16 (DL16), 2**24 in fp32.
+    is_fp32 = x.get_dtype() == torch.float32
+    max_len = (
+        NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 if is_fp32 else NON_ZERO_POS_TO_IDX_MAX_LEN
+    )
+    if scan_len > max_len:
+        raise Unsupported(
+            f"non_zero_pos_to_idx: scan dim of size {scan_len} exceeds "
+            f"{max_len}, the largest exact counter in {x.get_dtype()}"
+        )
+    kwargs = lowering._make_scan_inner(x, axis=axis, dtype=None)
+    out_dtype = torch_spyre._inductor.customops.non_zero_pos_to_idx_dtype(
+        x.get_dtype(), padval
+    )
+    if out_dtype != x.get_dtype():
+        # Host int32, device fp32 (layout propagation keeps x's format): the
+        # result indexes directly. The loader still reads x as it is, so there
+        # is no conversion.
+        kwargs["dtypes"] = (out_dtype,)
+    with _scan_feature_enabled():
+        (result,) = ir.Scan.create(
+            **kwargs, combine_fn=combine_fn, can_fallback_to_aten=False
+        )
+    # ``Scan.create`` realizes a scan into a ComputedBuffer holding the ``Scan``.
+    # Two other results are rejected. For a length-1 scan dim it returns a
+    # ``Pointwise`` that copies the input, which is the wrong answer here (a
+    # non-zero element must become 0 and a zero one ``padval``), and it is not
+    # lowered as ``where(x != 0, 0, padval)`` yet. A ``SplitScan`` is not a
+    # single scan.
+    scan = getattr(getattr(getattr(result, "data", None), "data", None), "data", None)
+    if type(scan) is not ir.Scan:
+        raise Unsupported(
+            f"non_zero_pos_to_idx: dim {dim} of size {x.get_size()} did not lower "
+            f"to a single scan"
+        )
+    return result
+
+
 @register_spyre_lowering(torch.ops.spyre.topkvalue)
-def lower_topkvalue(x, k, dim):
+def lower_topkvalue(x, k, dim, host_int32=False):
+    if host_int32 and x.get_dtype() != torch.float32:
+        raise Unsupported(f"topkvalue host_int32 needs float32, got {x.get_dtype()}")
     result = Reduction.create(
         reduction_type="topkvalue",
         input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
+        **_topk_reduction_kwargs(x, k, dim, torch.int32 if host_int32 else None),
     )
     result.realize()
     return result
@@ -933,6 +1051,54 @@ def lower_topkindex(x, k, dim):
     return result
 
 
+def _lower_count_non_zero(x, constant, dim, op, constant_name):
+    """Shared lowering for count_non_zero_{round_up,div_ceil}.
+
+    The reduced dim is kept with size 1, as topk keeps `k`, so the topk kwargs
+    builder is reused with size 1. The constant travels as an SDSC op constant.
+
+    """
+    dtype = x.get_dtype()
+    if dtype not in (torch.float16, torch.float32):
+        raise Unsupported(f"{op} supports float16 and float32, got {dtype}")
+    if constant < 1 or constant & (constant - 1):
+        raise Unsupported(f"{op}: {constant_name}={constant} must be a power of two")
+    if dtype == torch.float16:
+        n = x.get_size()[dim % len(x.get_size())]
+        # `n` may be symbolic; reject unless it is provably within the limit.
+        if not V.graph.sizevars.statically_known_leq(
+            n, FP16_COUNT_NON_ZERO_MAX_REDUCED
+        ):
+            raise Unsupported(
+                f"{op} along a float16 dim of size {n}: at most "
+                f"{FP16_COUNT_NON_ZERO_MAX_REDUCED} elements can be reduced; "
+                "use a float32 input"
+            )
+        if constant > FP16_COUNT_NON_ZERO_MAX_CONSTANT:
+            raise Unsupported(
+                f"{op} on float16: {constant_name}={constant} exceeds "
+                f"{FP16_COUNT_NON_ZERO_MAX_CONSTANT}"
+            )
+    result = SpyreReduction.create(
+        reduction_type=op,
+        input_node=x,
+        op_info={"constants": {constant_name: constant}},
+        **_topk_reduction_kwargs(x, 1, dim),
+    )
+    result.realize()
+    return result
+
+
+@register_spyre_lowering(torch.ops.spyre.count_non_zero_round_up)
+def lower_count_non_zero_round_up(x, roundup, dim):
+    return _lower_count_non_zero(x, roundup, dim, COUNT_NON_ZERO_ROUND_UP_OP, "roundup")
+
+
+@register_spyre_lowering(torch.ops.spyre.count_non_zero_div_ceil)
+def lower_count_non_zero_div_ceil(x, divisor, dim):
+    return _lower_count_non_zero(x, divisor, dim, COUNT_NON_ZERO_DIV_CEIL_OP, "divisor")
+
+
 def _pool2d_pair(value, default=None):
     """Normalize an int-or-pair pooling argument to a ``(h, w)`` tuple."""
     if value is None:
@@ -943,10 +1109,13 @@ def _pool2d_pair(value, default=None):
     return h, w
 
 
-# Value that will fill the explicitly-materialized max_pool2d pad halo.
-#
-# Currently referenced only from the commented-out halo call in
-# lower_max_pool2d_with_indices (padding is gated off there -- see that comment).
+# Value the backend fills a padded max_pool2d's LX pad lanes with
+# (the ``padval`` constant; see lower_max_pool2d_with_indices).
+# FP16_MIN (-65504), not -inf, as padding.get_pad_value uses for a max
+# reduction: -inf encodes as NaN through this path and max(x, NaN) == NaN would
+# poison the reduction.
+# Limit: a window whose real elements are all -inf returns -65504 on Spyre
+# where CPU returns -inf.
 _MAX_POOL_PAD_VALUE = FP16_MIN
 
 
@@ -980,6 +1149,16 @@ def _max_pool2d_indices_are_used() -> bool:
     return False
 
 
+def _check_pool_padding(op, kH, kW, pH, pW):
+    """Reject padding the SDSC window-padding path cannot represent: negative
+    pads, and pads over half the kernel (aten's own avg_pool2d check; the
+    absorption in codegen/superdsc.py assumes pad <= k // 2)."""
+    if pH < 0 or pW < 0:
+        raise Unsupported(f"{op} negative padding={(pH, pW)}")
+    if pH > kH // 2 or pW > kW // 2:
+        raise Unsupported(f"{op} padding={(pH, pW)} too large for kernel {(kH, kW)}")
+
+
 def _lower_pool2d(
     op,
     x,
@@ -994,10 +1173,9 @@ def _lower_pool2d(
     Shared by ``lower_avg_pool2d`` (``avgpoolfwd``) and
     ``lower_max_pool2d_with_indices`` (``maxpoolfwd``).
 
-    ``padding`` must already be zero here -- callers that support padding
-    materialize it into ``x`` first (see ``lower_max_pool2d_with_indices``),
-    because the SDSC pad lanes are ``NOZEROPAD`` and so carry adjacent HBM
-    contents rather than a reduction identity.
+    ``padding`` is symmetric per axis and is NOT materialized: ``x`` stays
+    unpadded in HBM and the backend fills the LX pad lanes on chip (codegen
+    emits ``padded_nozeropad`` + lx ``isZeroPadded``).
 
     Returns ``None`` if the kernel is degenerate along either axis (``k == 1``),
     letting the caller delegate to an in-tree lowering: ``op`` is a *windowed*
@@ -1010,47 +1188,31 @@ def _lower_pool2d(
     kH, kW = _pool2d_pair(kernel_size)
     sH, sW = _pool2d_pair(stride, default=kernel_size)
     pH, pW = _pool2d_pair(padding, default=0)
-    assert pH == 0 and pW == 0, (
-        f"_lower_pool2d requires padding to be materialized by the caller; "
-        f"got pad_h={pH}, pad_w={pW}"
-    )
 
     if kH == 1 or kW == 1:
         return None
 
     N, C, H_in, W_in = x.get_size()
 
-    H_out = (H_in - kH) // sH + 1
-    W_out = (W_in - kW) // sW + 1
+    H_out = (H_in + 2 * pH - kH) // sH + 1
+    W_out = (W_in + 2 * pW - kW) // sW + 1
 
-    # A pool whose batch is 2 or more AND whose output has a size-1 spatial
-    # extent reads from the WRONG BATCH: output batch n takes its window from
-    # another batch's image.  The SDSC compiles and the values are real input
-    # elements, so this is invisible without a positional-ramp input -- raise
-    # rather than fall back, because a silent wrong answer is what this guard
-    # exists to prevent.
-    #
-    # ``x.get_size()`` yields sympy Integers, so ``isinstance(N, int)`` is False
-    # even for a static batch -- concretize instead, and treat a genuinely
-    # symbolic batch as potentially > 1.
-    from .pass_utils import concretize_expr
-
-    try:
-        n_batch: int | None = int(concretize_expr(N))
-    except (TypeError, ValueError):
-        n_batch = None
-    if (
-        (H_out == 1 or W_out == 1)
-        and (n_batch is None or n_batch > 1)
-        and os.environ.get("TORCH_SPYRE_POOL_UNSAFE") != "1"
+    # inner_fn reads ``ho * s + kh`` without the ``-pad`` shift, so on a padded
+    # axis with ``out * s > in`` the index runs past the input extent and
+    # views.py splits it into a second coordinate (codegen then fails with
+    # "pool dim label count ... does not match iteration-space rank").  An
+    # unpadded axis with stride > kernel overshoots too, but views.py clamps
+    # that residual, so only padded axes are rejected.
+    # TODO: support this by giving views.py per-dim window coordinates.
+    for axis, pad, out, s, size in (
+        ("H", pH, H_out, sH, H_in),
+        ("W", pW, W_out, sW, W_in),
     ):
-        raise Unsupported(
-            f"pool with batch={n_batch if n_batch is not None else N} "
-            f"and a size-1 spatial output "
-            f"({H_out}x{W_out}) is not supported: the output reads from the "
-            "wrong batch. Batch 1 is correct at any geometry, and batch > 1 is "
-            "correct when both spatial output extents exceed 1."
-        )
+        if pad > 0 and out * s > size:
+            raise Unsupported(
+                f"{op} padding={(pH, pW)}: padded {axis} axis reads past the "
+                f"input (out {out} * stride {s} > in {size})"
+            )
 
     pool_params = {
         "kernel_h": kH,
@@ -1075,6 +1237,12 @@ def _lower_pool2d(
     def inner_fn(index, reduction_index):
         n, c, ho, wo = index
         kh, kw = reduction_index
+        # The window origin deliberately omits the ``-pad`` shift.  The SDSC's
+        # paddingSizes_ / padded_nozeropad coordinates determine the real
+        # addressing (pad lanes filled on chip with padval); this index only
+        # feeds layout/coordinate analysis, which cannot represent a negative
+        # constant offset ("Unsupported coordinate expression -c0/32").  The
+        # depthwise conv lowering's inner_fn is schematic in the same way.
         hi = ho * sH + kh
         wi = wo * sW + kw
         return x.make_loader()([n, c, hi, wi])
@@ -1153,8 +1321,10 @@ def lower_avg_pool2d(
     sH, sW = _pool2d_pair(stride, default=kernel_size)
     pH, pW = _pool2d_pair(padding if padding else 0)
 
-    if pH > 0 or pW > 0:
-        raise Unsupported("avg_pool2d with non-zero padding not yet supported")
+    _check_pool_padding("avg_pool2d", kH, kW, pH, pW)
+    # Padding is filled on chip with the default padval 0 (see _lower_pool2d).
+    # With count_include_pad the pad lanes count toward the divisor, so the
+    # mean multiplier stays 1 / (kH * kW).
 
     result = _lower_pool2d(
         AVGPOOL2D_OP,
@@ -1225,13 +1395,7 @@ def lower_max_pool2d_with_indices(
     sH, sW = _pool2d_pair(stride, default=kernel_size)
     pH, pW = _pool2d_pair(padding if padding else 0)
 
-    if pH < 0 or pW < 0:
-        raise Unsupported(f"max_pool2d negative padding={(pH, pW)}")
-    if pH > kH // 2 or pW > kW // 2:
-        # Matches aten's own check: pad must not exceed half the kernel.
-        raise Unsupported(
-            f"max_pool2d padding={(pH, pW)} too large for kernel {(kH, kW)}"
-        )
+    _check_pool_padding("max_pool2d", kH, kW, pH, pW)
 
     if kH == 1 or kW == 1:
         # Degenerate k==1 window (see _lower_pool2d).  Delegate to the in-tree
@@ -1241,32 +1405,10 @@ def lower_max_pool2d_with_indices(
             x, [kH, kW], [sH, sW], [pH, pW], [dH, dW], ceil_mode
         )
 
-    pooled_input = x
-    if pH > 0 or pW > 0:
-        # The intended implementation is the explicit halo below: the SDSC pad
-        # lanes are NOZEROPAD (_memorg_extra emits isPadded=1/isZeroPadded=0), so
-        # a padded pool read span pulls adjacent HBM rather than an identity
-        # value -- for a max reduction any such lane that exceeds the real window
-        # would win.  There is no -inf pad-fill PadType, so the halo has to be
-        # materialized with the max identity and the pool itself run unpadded.
-        # (The fill is _FP16_MIN, not float("-inf"), for the same reason codegen
-        # uses it for _get_mask_value("max"): -inf encodes as NaN through this
-        # path, and max(x, NaN) == NaN would poison the whole reduction rather
-        # than just the padded lanes.)
-        #
-        # It is gated off because materializing that halo is not yet expressible.
-        # The one line to restore when that is fixed:
-        #   pooled_input = lower_constant_pad_nd(
-        #       x, [pW, pW, pH, pH], _MAX_POOL_PAD_VALUE
-        #   )
-        raise Unsupported(
-            f"max_pool2d padding={(pH, pW)} not yet supported: the pad halo "
-            "cannot be materialized on the physically-NHWC pool input "
-            "(constant_pad_nd on a permuted NCHW view yields an unsupported "
-            "stick expression)"
-        )
-
-    values = _lower_pool2d(MAXPOOL2D_OP, pooled_input, (kH, kW), (sH, sW), (0, 0))
+    constants = {"padval": _MAX_POOL_PAD_VALUE} if (pH > 0 or pW > 0) else None
+    values = _lower_pool2d(
+        MAXPOOL2D_OP, x, (kH, kW), (sH, sW), (pH, pW), constants=constants
+    )
     assert values is not None, "k==1 window handled above"
 
     # aten.max_pool2d_with_indices is two-output, so the lowering must return a
@@ -1501,6 +1643,78 @@ def lower_mean_default(x, *, dtype=None):
     return lower_mean(x, axis=axis, keepdim=False, dtype=dtype)
 
 
+def _lower_sum_impl(x, axis, keepdim, dtype=None):
+    """Lower sum over ``axis``, accumulating in ``comp_dtype``.
+
+    bool/int32/int64 inputs accumulate in fp32 (INT_TO_FLOAT). fp32 holds integers
+    exactly only up to 2**24, so an int32/int64 input with an element or a running
+    sum above 2**24 that fp32 cannot represent gives an inexact result (#6683).
+    A bool sum is a count, so it is exact while the element count stays below 2**24.
+    """
+    comp_dtype = _promoted_dtype(x, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
+    # When the caller requests a wider float output dtype (e.g. fp16.sum(dtype=fp32)),
+    # widen comp_dtype so the accumulation runs in that wider type rather than reducing
+    # in fp16 and upcasting only after.  This avoids large precision loss on fp16 inputs
+    # (max abs err ~50 on (8, 4096) inputs when reduced in fp16).
+    if dtype is not None and dtype.is_floating_point:
+        comp_dtype = torch.promote_types(comp_dtype, dtype)
+
+    if dtype is not None:
+        result_dtype = dtype
+    elif not x.get_dtype().is_floating_point:
+        result_dtype = torch.int64
+    else:
+        result_dtype = x.get_dtype()
+
+    if x.get_dtype() != comp_dtype:
+        x_comp = to_dtype(x, comp_dtype)
+        origin = x.get_origin_node() if isinstance(x, ir.IRNode) else None
+        _ensure_synthetic_origin(
+            x_comp,
+            torch.ops.prims.convert_element_type.default,
+            () if origin is None else (origin,),
+        )
+        x_comp.realize()
+    else:
+        x_comp = x
+
+    kwargs = lowering._make_reduction_inner(
+        x_comp,
+        axis=axis,
+        keepdims=keepdim,
+        dtype=comp_dtype,
+        override_return_dtype=None,
+    )
+    result = Reduction.create(
+        reduction_type="sum",
+        input_node=x_comp,
+        **kwargs,
+    )
+    result.realize()
+
+    if comp_dtype != result_dtype:
+        skip_trunc = not x.get_dtype().is_floating_point
+        return to_dtype(result, result_dtype, skip_trunc=skip_trunc)
+    return result
+
+
+@register_spyre_lowering(torch.ops.aten.sum.dim_IntList, type_promotion_kind=None)
+def lower_sum_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if dim is None:
+        axis = list(range(len(x.get_size())))
+    elif isinstance(dim, int):
+        axis = [dim]
+    else:
+        axis = list(dim)
+    return _lower_sum_impl(x, axis=axis, keepdim=keepdim, dtype=dtype)
+
+
+@register_spyre_lowering(torch.ops.aten.sum.default, type_promotion_kind=None)
+def lower_sum_default(x, *, dtype=None):
+    axis = list(range(len(x.get_size())))
+    return _lower_sum_impl(x, axis=axis, keepdim=False, dtype=dtype)
+
+
 @register_spyre_lowering(torch.ops.spyre.gelu)
 def lower_gelu(x, approximate="none"):
     pw = Pointwise.create(
@@ -1533,6 +1747,35 @@ def lower_silu(x):
     return pw
 
 
+def _lower_shift_by_constant(op, x, amount: int):
+    """A shift as its own kernel, the amount passed as a scalar like clamp's bounds.
+
+    The amount becomes the instruction immediate, so it must reach the op
+    handler as a Python int and not as a constant buffer.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=lambda index: fn(x.make_loader()(index), amount),
+        ranges=x.get_size(),
+        origin_node=x.get_origin_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_left)
+def lower_shift_left(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_left, x, amount)
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_right)
+def lower_shift_right(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_right, x, amount)
+
+
 @register_spyre_lowering(torch.ops.spyre.softplus)
 def lower_softplus(x, beta=1.0, threshold=20.0):
     fn = lowering.ops_wrapper(torch.ops.spyre.softplus.__name__)
@@ -1550,6 +1793,35 @@ def lower_softplus(x, beta=1.0, threshold=20.0):
     )
     pw.realize()
     return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.addi16)
+def lower_addi16(x, y):
+    return _spyre_pointwise(torch.ops.spyre.addi16, x, y)
+
+
+@register_spyre_lowering(torch.ops.spyre.rotlxori16)
+def lower_rotlxori16(x, y, n):
+    return _spyre_pointwise(torch.ops.spyre.rotlxori16, x, y, consts=(n,))
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_low24_to_fp32)
+def lower_i16_low24_to_fp32(x):
+    return _spyre_pointwise(torch.ops.spyre.i16_low24_to_fp32, x, dtype=torch.float32)
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_top3_to_fp32)
+def lower_i16_top3_to_fp32(a, b, c):
+    return _spyre_pointwise(
+        torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
+    )
+
+
+@register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
+def lower_view_dtype(x, dtype):
+    """``x.view(dtype)`` between dtypes of SPYRE_RAW_BITS_DTYPES (check_bit_view)."""
+    check_bit_view(x.get_dtype(), dtype)
+    return lowering.to_dtype_bitcast(x, dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)
@@ -1961,6 +2233,11 @@ def _validate_reoffset_supported(layout, offset) -> None:
     ``offset % elems_per_stick == 0`` yet still miscompiles, and detecting it
     would require the base-storage layout that is unavailable here. It stays a
     documented known limitation (``test_column_slice_inner_offset``).
+
+    The eager dispatcher applies the same rule up front
+    (``_d2d_offset_is_stick_aligned`` in ``torch_spyre/ops/eager.py``) to
+    route an unaligned source view through the host instead of reaching this
+    rejection; keep the two in step.
     """
     try:
         off = int(offset)
@@ -1982,7 +2259,7 @@ def _validate_reoffset_supported(layout, offset) -> None:
         )
 
 
-@register_spyre_lowering(torch.ops.spyre.copy_from_d2d)
+@register_spyre_lowering(torch.ops.spyre.copy_from_d2d, type_promotion_kind=None)
 def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # A sliced src/dst reaches us as a graph input whose storage_offset was
     # dropped (offset==0 on its layout). Re-introduce the offsets in-graph so
@@ -1991,6 +2268,26 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # silently returns the first call's data. See _reoffset above.
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
+    # Registered with type_promotion_kind=None: the default promotes over every
+    # argument, the int offsets included, so two bool tensors became int64 copies
+    # and mutate_to wrote a converted copy of dst instead of dst. No kernel was
+    # emitted and the copy was silently dropped (#6043). The cast to dst's dtype
+    # that the promotion used to provide is made here instead, through this
+    # module's to_dtype so copy_ converts like .to(): float -> int truncates
+    # (#5126) and fp16 -> int32 goes through fp32. The guard stays because
+    # to_dtype returns a clone for the same dtype.
+    src_dtype, dst_dtype = src.get_dtype(), dst.get_dtype()
+    if src_dtype != dst_dtype:
+        src = to_dtype(src, dst_dtype)
+        if get_elem_in_stick(src_dtype) != get_elem_in_stick(dst_dtype):
+            # These casts stagger their output on the device (fp16 -> int32 goes
+            # through a DL16_TO_FP32 fp32, int32 -> fp16 through FP32_TO_DL16).
+            # Fused into the mutation of dst, the staggered values land in dst's
+            # STANDARD layout unshuffled. Realized into a buffer of its own, the
+            # cast keeps the staggered tag and the copy into dst restores the
+            # order. TODO(#7288): drop the extra buffer and kernel once a staggered
+            # cast into a fixed STANDARD layout is shuffled.
+            src.realize()
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
         if src_off != 0:
@@ -2227,7 +2524,7 @@ def lower_full(size, fill_value, dtype=None, layout=None, device=None, pin_memor
     assert not pin_memory, f"doesn't support pin_memory={pin_memory}"
     if dtype is None:
         dtype = torch.get_default_dtype()
-    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
         return ir.TensorBox.create(
             ir.FallbackKernel.create(
                 torch.ops.aten.full.default,
@@ -2276,6 +2573,40 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
     # would hand the caller the shared cached buffer.
     return clone(coord) if owned else coord
+
+
+@register_spyre_lowering(
+    torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
+)
+def lower_full_with_layout(size, fill_value, device, dtype, layout):
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
+        # Accepted by spyre::full_with_layout (the identity op's dtypes), but
+        # lower_full has no device kernel for it, so there is no buffer to stamp.
+        raise Unsupported(
+            f"spyre::full_with_layout: no device constant fill for dtype {dtype}"
+        )
+    if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
+        # The layout is a fixed constant, so it cannot follow a dynamic size.
+        raise Unsupported(
+            f"spyre::full_with_layout: size {list(size)} is dynamic; "
+            "device_layout= needs a static size"
+        )
+    result = lower_full(size, fill_value, dtype=dtype, device=device)
+    # lower_full returns an unrealized Pointwise; realize it so there is a
+    # ComputedBuffer to stamp the FixedTiledLayout on, which propagate_layouts reads
+    # through get_layout() in its is_constant_fill branch.
+    result.realize()
+    buf = result.data.data
+    if not isinstance(buf, ir.ComputedBuffer):
+        raise Unsupported(
+            f"spyre::full_with_layout: lower_full gave {type(buf).__name__}, "
+            "expected a ComputedBuffer to stamp the layout on"
+        )
+    # Host strides are placeholders — finalize_layouts overwrites them later;
+    # only device_layout matters here.
+    contiguous_strides = ir.FlexibleLayout.contiguous_strides(list(size))
+    buf.layout = FixedTiledLayout(device, dtype, list(size), contiguous_strides, layout)
+    return result
 
 
 @register_spyre_lowering(torch.ops.spyre.constant.default, type_promotion_kind=None)
@@ -2357,6 +2688,27 @@ def _mark_copy_back_candidate(first_new_op: int, dst) -> None:
             setattr(op, COPY_BACK_CANDIDATE_ATTR, True)
 
 
+@register_spyre_lowering(torch.ops.aten.copy.default, type_promotion_kind=None)
+def spyre_copy(dst, src, non_blocking=False):
+    """Lower the functional ``copy``, converting ``src`` as ``.to()`` does.
+
+    Functionalization turns ``dst.copy_(src)`` on a graph input into
+    ``copy(dst, src)`` and a same-dtype ``copy_`` write-back, so the dtype
+    conversion of a compiled ``copy_`` happens here. Upstream's lowering
+    converts with its own ``to_dtype``, which emits one conversion op: for a
+    pair the device has no op for (float16, bfloat16 or bool to int32, int32 to
+    float16 or bfloat16) codegen raises ``Unsupported``, and float32 -> int32
+    floors instead of truncating (#5126). This module's ``to_dtype`` goes through
+    float32 and truncates. Upstream then only clones.
+    """
+    if isinstance(src, ir.IRNode):
+        if src.get_device() != dst.get_device():
+            src = lowering.to_device(src, dst.get_device())
+        if src.get_dtype() != dst.get_dtype():
+            src = to_dtype(src, dst.get_dtype())
+    return lowering.copy(dst, src, non_blocking)
+
+
 @register_spyre_lowering(torch.ops.aten.copy_.default, type_promotion_kind=None)
 def spyre_copy_(dst, src, non_blocking=False):
     """Lower ``copy_`` and mark graph-input copy-back candidates.
@@ -2396,18 +2748,6 @@ def lower_cat(inputs, dim=0):
         )
         lowering.mutate_to(sliced_output, input_tensor)
         offset += input_tensor.get_size()[dim]
-
-    # Workaround pending #6263: patch_env cannot recover the env entry for this
-    # buffer (it is not in name_to_users), so the lookup in split_multi_ops fails
-    # with "No FX node for bufN" when a fused body loads the cat result directly.
-    # Register a dummy node here instead. Remove when #6263 is resolved.
-    fx_graph = V.graph.graph
-    first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
-    with fx_graph.inserting_before(first_compute_node):
-        fx_node = fx_graph.create_node("call_function", torch.ops.aten.cat.default, ())
-    with V.fake_mode:
-        fx_node.meta["val"] = ir.ir_node_to_tensor(output)
-    V.graph.env[fx_node] = output
 
     return output
 
@@ -2576,9 +2916,17 @@ def to_dtype(x, dst_dtype, use_compute_types=True, *, skip_trunc=False):
         as_float = to_dtype(x, torch.float32, use_compute_types)
         return to_dtype(as_float, dst_dtype, use_compute_types)
 
-    # A cast to bool tests against zero rather than converting a value.
-    if src_dtype in integer and dst_dtype == torch.bool:
-        return lower_ne_scalar(x, 0)
+    # A cast to bool tests against zero rather than converting a value. The device
+    # would keep a float as it is, but logical_and multiplies its operands and
+    # logical_or takes their maximum, which are right only for 0 and 1.
+    if dst_dtype == torch.bool:
+        if src_dtype in float16_format:
+            # NaN is True, but the device's fp16 compare finds NaN != 0 false. It
+            # finds NaN == 0 false too, so negate that. An fp32 inf that was
+            # converted to fp16 is a NaN here as well.
+            return lower_eq_scalar(lower_eq_scalar(x, 0), 0)
+        if src_dtype == torch.float32 or src_dtype in integer:
+            return lower_ne_scalar(x, 0)
 
     # Check if conversion is supported by backend
     if not DtypeOpTable.is_supported(src_dtype, dst_dtype):
@@ -2601,26 +2949,31 @@ def to_dtype(x, dst_dtype, use_compute_types=True, *, skip_trunc=False):
     )
 
 
-def with_int64_fallback(fn, *args, convert_output=True):
-    """
-    Helper to handle int64 operations by converting to fp32.
+def with_int_as_float32(fn, *args, convert_output=True, out_dtype=None):
+    """Run an integer lowering in float32 on the device, as the hardware has no
+    integer kernel for it.
+
+    int32 and int64 arguments are converted to float32, ``fn`` runs on them, and
+    the result is converted to the dtype the arguments promote to. It is exact
+    while every value, inputs and result, stays within a magnitude of 2**24.
 
     Args:
         fn: The lowering function to call
-        *args: Arguments to pass to fn
-        convert_output: If True, convert output back to int64.
+        *args: Arguments to pass to fn; int and float literals pass through
+        convert_output: If True, convert the output to the dtype the operands
+                       promote to: the integer dtype when every operand is an
+                       integer, otherwise the float dtype (int64 - fp32 -> fp32).
                        Set to False for operations like div that should return float.
+        out_dtype: The integer dtype to convert the output to, when it is not the
+                   input's (prod returns int64 for int32).
     """
-    # Skip constants (int/float literals) that don't have get_dtype()
-    has_int64 = False
-    for x in args:
-        if isinstance(x, (int, float)):
-            continue
-        if hasattr(x, "get_dtype") and x.get_dtype() == torch.int64:
-            has_int64 = True
-            break
-
-    if not has_int64:
+    has_int = any(
+        not isinstance(x, (int, float))
+        and hasattr(x, "get_dtype")
+        and x.get_dtype() in (torch.int32, torch.int64)
+        for x in args
+    )
+    if not has_int:
         return fn(*args)
 
     def convert(x):
@@ -2644,8 +2997,26 @@ def with_int64_fallback(fn, *args, convert_output=True):
     output = fn(*[convert(x) for x in args])
 
     if convert_output:
-        # The ops served here combine integer values into integer values.
-        return to_dtype(output, torch.int64, skip_trunc=True)
+        result_dtype = out_dtype or _promoted_dtype(
+            *args, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+        )
+        if result_dtype in (torch.int32, torch.int64):
+            # Integer operands combine into an integer value.
+            return to_dtype(output, result_dtype, skip_trunc=True)
+        if output.get_dtype() != result_dtype:
+            # A cast to float16 changes the stick size, which layout propagation
+            # handles only for a convert_element_type origin; fused into the
+            # result it would carry fn's origin instead. So realize the result
+            # and give the cast a buffer and an origin of its own.
+            output.realize()
+            cast = to_dtype(output, result_dtype)
+            origin = output.get_origin_node()
+            _ensure_synthetic_origin(
+                cast,
+                torch.ops.prims.convert_element_type.default,
+                () if origin is None else (origin,),
+            )
+            return cast
 
     return output
 
@@ -2859,15 +3230,22 @@ def lower_mul(x, y):
 
 
 # NOTE (follow-up): int64 sub still goes through the fp32 round-trip in
-# with_int64_fallback, so unlike add/mul it is inexact above 2**24. The planned
-# fix is to rewrite ``x - alpha * y`` as ``x + (-alpha) * y`` so that int32/int64
-# sub reuses the native addi32toi32 / muli32toi32 path.
+# with_int_as_float32, so unlike add/mul it is inexact above 2**24. The planned
+# fix is to rewrite ``x - alpha * y`` as ``x + (-alpha) * y`` so that int64
+# sub reuses the native add/mul path, as int32 sub already does below.
 @register_spyre_lowering(
     torch.ops.aten.sub.Tensor,
     type_promotion_kind=None,
     broadcast=False,
 )
 def lower_sub(x, y, *, alpha=1):
+    result_dtype = _promoted_dtype(x, y, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH)
+    if result_dtype == torch.int32:
+        # There is no subi32toi32 intrinsic: compute x + (-alpha) * y with the
+        # native addi32toi32 / muli32toi32 ops instead.
+        if isinstance(y, (int, float)):
+            return lowering.add(x, -alpha * y)
+        return lowering.add(x, lowering.mul(y, -alpha))
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
     if alpha != 1:
         alpha_tensor = lower_full(
@@ -2877,9 +3255,9 @@ def lower_sub(x, y, *, alpha=1):
             device=y.get_device(),
         )
         alpha_tensor.realize()
-        y = with_int64_fallback(lowering.mul, y, alpha_tensor)
+        y = with_int_as_float32(lowering.mul, y, alpha_tensor)
         y.realize()
-    return with_int64_fallback(lowering.sub, x, y)
+    return with_int_as_float32(lowering.sub, x, y)
 
 
 def _realized(t):
@@ -2907,16 +3285,16 @@ def _div_operand_dtypes(x, y):
       fp32 / fp32     | fp32      | fp32         | no
       fp16 / fp16     | fp16      | fp16         | no
       fp16 / fp32     | fp32      | fp32         | no
-      int32 / int32   | fp32      | int32        | yes (floor only)
-      int64 / int64   | fp32      | int64        | yes (floor only)
+      int32 / int32   | fp32      | int32        | yes (floor/trunc)
+      int64 / int64   | fp32      | int64        | yes (floor/trunc)
       int32 / fp32    | fp32      | fp32         | no
       int32 / fp16    | fp16      | fp16         | no (fp16 dominates)
       int64 / fp32    | fp32      | fp32         | no
       int64 / fp16    | fp16      | fp16         | no (fp16 dominates)
       bool / fp16     | fp16      | fp16         | no (fp16 dominates)
       bool / fp32     | fp32      | fp32         | no (fp32 dominates)
-      bool / int32    | fp32      | int32        | yes (floor only)
-      bool / int64    | fp32      | int64        | yes (floor only)
+      bool / int32    | fp32      | int32        | yes (floor/trunc)
+      bool / int64    | fp32      | int64        | yes (floor/trunc)
     """
     if not any(hasattr(v, "get_dtype") for v in (x, y)):
         return None, None
@@ -2950,7 +3328,13 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
                              Emits ~20 realize() barriers for a tensor divisor
                              (~15 for a scalar divisor) — one per SDSC op; this
                              is the minimum required for the sign-aware correction.
-    - rounding_mode="trunc": not yet implemented (raises Unsupported).
+    - rounding_mode="trunc": comp_dtype for the correction arithmetic; cast back
+                             to result_dtype at the end (int inputs → int out).
+                             Runs the "floor" correction on |x| / |y|, where it
+                             needs no sign handling, then applies sign(x)*sign(y)
+                             by negation (exact). Emits ~18 realize() barriers
+                             for a tensor divisor (~15 for a scalar divisor,
+                             whose |y| and sign fold at compile time).
 
     The scalar-divisor sign optimisation (y < 0 fold) requires y to be a
     concrete Python int or float; sympy/symbolic scalars are not supported.
@@ -2960,6 +3344,9 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
     if comp_dtype is not None:
         x = _convert_to_dtype(x, comp_dtype)
         y = _convert_to_dtype(y, comp_dtype)
+
+    aten_ge = lowering.lowerings[torch.ops.aten.ge.Tensor]
+    aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
 
     if rounding_mode == "floor":
         # All operands are now at comp_dtype (fp32 for integer inputs).
@@ -3003,8 +3390,6 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         #   rem_s <  0      => qf overestimated  by 1  (subtract 1)
         # The two conditions are mutually exclusive (rem_s < 0 and rem_s >= abs_y
         # cannot both hold), so at most one correction is applied per element.
-        aten_ge = lowering.lowerings[torch.ops.aten.ge.Tensor]
-        aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
         prod = _realized(lowering.mul(qf, y))
         rem = _realized(lowering.sub(x, prod))
         if hasattr(y, "get_dtype"):
@@ -3054,8 +3439,60 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         return qf
 
     elif rounding_mode == "trunc":
-        # TODO(PR#3610): implement trunc-mode floor-division
-        raise Unsupported("div with rounding_mode='trunc' is not yet implemented")
+        # trunc(x/y) = sign(x)*sign(y) * floor(|x| / |y|). Negation is exact, so
+        # the quotient is computed on magnitudes with the same residual correction
+        # as the "floor" branch, and the sign is applied last.
+        # Same barrier / built-in conventions as the "floor" branch; the same
+        # quotient-magnitude bound, residual-destruction and DL16 limits apply.
+        #
+        # With both operands non-negative, the floor branch's special cases go
+        # away:
+        #   - sign(|y|) = +1, so rem needs no normalisation (no rem_s / abs_y
+        #     select).
+        #   - |x| < |y| => the quotient is 0, never -1. If div rounds |x|/|y| up
+        #     to 1.0, then |y|/2 <= |x| < |y| and rem = |x| - |y| is exact
+        #     (Sterbenz) and negative, so under_est corrects it to 0.
+        #   - |x/y| underflowing floors to +0, which is already correct, so no
+        #     qf_initial < 0 restore is needed.
+        abs_x = _realized(lowering.abs(x))
+        if hasattr(y, "get_dtype"):
+            abs_y = _realized(lowering.abs(y))
+        else:
+            # y is a Python scalar: fold |y| and its sign at compile time.
+            assert isinstance(y, (int, float)), (
+                f"_lower_div_impl: scalar divisor must be int or float, got {type(y)}"
+            )
+            abs_y = -y if y < 0 else y
+        qf = _realized(lowering.div(abs_x, abs_y))
+        qf = _realized(lowering.floor(qf))
+        # Residual via multiply-subtract (exact), as in the "floor" branch.
+        # Correct truncation of magnitudes satisfies 0 <= rem < abs_y.
+        prod = _realized(lowering.mul(qf, abs_y))
+        rem = _realized(lowering.sub(abs_x, prod))
+        over_est = _realized(aten_ge(rem, abs_y))
+        under_est = _realized(aten_lt(rem, 0.0))
+        qf_plus1 = _realized(lowering.add(qf, 1.0))
+        qf = _realized(lowering.where(over_est, qf_plus1, qf))
+        # qf_minus1 must derive from the UPDATED qf, so the two corrections
+        # compose instead of the second silently discarding the first.
+        qf_minus1 = _realized(lowering.sub(qf, 1.0))
+        qf = _realized(lowering.where(under_est, qf_minus1, qf))
+        # Apply sign(x)*sign(y) as two selects rather than a bool ne(x<0, y<0).
+        # Do not test mul(x, y) < 0: the product can underflow to 0 or overflow.
+        # On device, negating qf = +0 gives +0.0, so e.g. -1.0 / 2.0 (trunc) is
+        # 0.0 where CPU gives -0.0 (same as lower_trunc). The values compare
+        # equal; only signbit differs.
+        x_neg = _realized(aten_lt(x, 0.0))
+        qf = _realized(lowering.where(x_neg, _realized(lowering.neg(qf)), qf))
+        if hasattr(y, "get_dtype"):
+            y_neg = _realized(aten_lt(y, 0.0))
+            qf = _realized(lowering.where(y_neg, _realized(lowering.neg(qf)), qf))
+        elif y < 0:
+            qf = _realized(lowering.neg(qf))
+        # Cast back to result_dtype (e.g. fp32 → int32/int64 for integer inputs).
+        if result_dtype is not None and result_dtype != comp_dtype:
+            return to_dtype(qf, result_dtype, skip_trunc=True)
+        return qf
 
     else:
         # rounding_mode=None (true division): result is always comp_dtype (float),
@@ -3103,7 +3540,7 @@ def lower_floor_divide(x, y):
 )
 def lower_minimum(x, y):
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
-    return with_int64_fallback(lowering.minimum, x, y)
+    return with_int_as_float32(lowering.minimum, x, y)
 
 
 @register_spyre_lowering(
@@ -3113,7 +3550,7 @@ def lower_minimum(x, y):
 )
 def lower_maximum(x, y):
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
-    return with_int64_fallback(lowering.maximum, x, y)
+    return with_int_as_float32(lowering.maximum, x, y)
 
 
 # ---------------------------------------------------------------------------
@@ -3321,6 +3758,32 @@ lower_gt_tensor, lower_gt_scalar = _register_cmp_lowerings("gt", "gt")
 lower_ge_tensor, lower_ge_scalar = _register_cmp_lowerings("ge", "ge")
 
 
+def _register_logical_lowering(aten_packet):
+    """Register a two-operand logical op that converts its operands with to_dtype.
+
+    The stock lowering converts them to bool with Inductor's own cast, which
+    bypasses the test against zero in ``to_dtype``.
+    """
+    stock = lowering.lowerings[aten_packet.default]
+
+    @register_spyre_lowering(
+        aten_packet.default,
+        name=aten_packet.__name__,
+        type_promotion_kind=None,
+        override_return_dtype=torch.bool,
+    )
+    def _logical(x, y):
+        if _is_host_cmp(x, y):
+            return stock(x, y)
+        return stock(_convert_to_dtype(x, torch.bool), _convert_to_dtype(y, torch.bool))
+
+    return _logical
+
+
+lower_logical_and = _register_logical_lowering(torch.ops.aten.logical_and)
+lower_logical_or = _register_logical_lowering(torch.ops.aten.logical_or)
+
+
 @register_spyre_lowering(torch.ops.spyre.qfp8ch)
 def lower_qfp8ch(x):
     """
@@ -3459,8 +3922,9 @@ def lower_quantscalepertokenfp8(x, scale_ub=FP8_E4M3FN_MAX):
     type_promotion_kind=None,
 )
 def lower_prod_dim(x, dim, keepdim=False):
-    # int64 is not natively supported by the hardware prod reduction; convert to
-    # fp32 via with_int64_fallback and cast the output back to int64.
+    # The hardware prod reduction has no integer kernel; with_int_as_float32
+    # runs it in fp32 and casts the output to int64, as torch.prod promotes
+    # every integer input to it.
     def _prod_dim_impl(x):
         kwargs = lowering._make_reduction_inner(
             x, axis=[dim], keepdims=keepdim, dtype=x.dtype, override_return_dtype=None
@@ -3469,7 +3933,18 @@ def lower_prod_dim(x, dim, keepdim=False):
         result.realize()
         return result
 
-    return with_int64_fallback(_prod_dim_impl, x)
+    return with_int_as_float32(_prod_dim_impl, x, out_dtype=torch.int64)
+
+
+def _realized_fp16_to_bool(x):
+    """Cast to bool an fp16 buffer realized inside a lowering.
+
+    The cast is two compares. split_multi_ops cannot split them once they are fused
+    over a buffer that has no FX node, so the first one gets its own buffer.
+    """
+    is_zero = lower_eq_scalar(x, 0)
+    is_zero.realize()
+    return lower_eq_scalar(is_zero, 0)
 
 
 @register_spyre_lowering(torch.ops.aten.any.dim, type_promotion_kind=None)
@@ -3490,7 +3965,7 @@ def lower_any_dim(x, dim, keepdim=False):
         **kwargs,
     )
     result.realize()
-    return to_dtype(result, torch.bool)
+    return _realized_fp16_to_bool(result)
 
 
 @register_spyre_lowering(torch.ops.aten.any.default, type_promotion_kind=None)
@@ -3506,7 +3981,7 @@ def lower_any_def(x):
         **kwargs,
     )
     result.realize()
-    return to_dtype(result, torch.bool)
+    return _realized_fp16_to_bool(result)
 
 
 # ============================================================================
